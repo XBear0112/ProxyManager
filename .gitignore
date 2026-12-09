@@ -1,0 +1,27 @@
+# Go build & test artifacts
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.*
+/bin/
+
+# Wails build & frontend artifacts
+/build/bin/
+/frontend/dist/
+/frontend/node_modules/
+
+# Runtime / local user data
+/data/
+*.log
+.env
+*.local
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
