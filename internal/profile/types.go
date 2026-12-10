@@ -23,9 +23,12 @@ const (
 
 // 支援的運行模式。
 const (
-	ModeL1   = "L1"
-	ModeL3   = "L3"
-	ModeAuto = "AUTO"
+	ModeL1 = "L1"
+	ModeL3 = "L3"
+	// ModeSystem 是「原生啟動・跟隨系統代理」模式：不綁定代理節點、
+	// 不注入任何代理環境變數、不展開參數佔位符，但仍受 Job Object 進程樹管控。
+	ModeSystem = "SYSTEM"
+	ModeAuto   = "AUTO"
 )
 
 // 哨兵錯誤。

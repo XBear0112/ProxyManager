@@ -114,6 +114,38 @@ func TestHelperProcess(t *testing.T) {
 		}
 		time.Sleep(1500 * time.Millisecond)
 		_ = c.Close()
+	case "sysproxy-direct":
+		c, err := net.DialTimeout("tcp", "127.0.0.1:"+tcpPort, 5*time.Second)
+		if err != nil {
+			os.Exit(20)
+		}
+		time.Sleep(1200 * time.Millisecond)
+		_ = c.Close()
+	case "arg-proxy":
+		proxyURL := ""
+		for i := 1; i < len(os.Args); i++ {
+			a := os.Args[i]
+			if strings.HasPrefix(a, "--proxy-server=") {
+				proxyURL = a[len("--proxy-server="):]
+			} else if a == "--proxy-server" && i+1 < len(os.Args) {
+				proxyURL = os.Args[i+1]
+			}
+		}
+		if proxyURL == "" {
+			os.Exit(21)
+		}
+		u, err := url.Parse(proxyURL)
+		if err != nil {
+			os.Exit(22)
+		}
+		c, err := net.DialTimeout("tcp", u.Host, 5*time.Second)
+		if err != nil {
+			os.Exit(23)
+		}
+		fmt.Fprintf(c, "GET http://127.0.0.1:%s/ HTTP/1.1\r\nHost: 127.0.0.1:%s\r\nProxy-Connection: keep-alive\r\n\r\n", httpPort, httpPort)
+		_, _ = bufio.NewReader(c).ReadString('\n')
+		time.Sleep(1200 * time.Millisecond)
+		_ = c.Close()
 	case "listen-only":
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
@@ -307,6 +339,28 @@ func TestClassify_LoopbackNonProbe(t *testing.T) {
 	got := Classify(nil, events, nil, 12345, ClassifyOptions{TreatLoopbackNonProbeAsBypass: true})
 	if got.Verdict != VerdictDirectBypass || len(got.BypassTCP) != 1 {
 		t.Fatalf("strict must count loopback: %+v", got)
+	}
+}
+
+func TestMatchesSystemProxy_NormalisesIPv6(t *testing.T) {
+	endpoints := []Endpoint{{Host: "0:0:0:0:0:0:0:1", Port: 7897}}
+	if !matchesSystemProxy("::1", 7897, endpoints) {
+		t.Fatal("expanded ::1 endpoint must match the compressed ::1 observation")
+	}
+	if !matchesSystemProxy("0:0:0:0:0:0:0:1", 7897, []Endpoint{{Host: "::1", Port: 7897}}) {
+		t.Fatal("compressed endpoint must match the expanded observation")
+	}
+	if !matchesSystemProxy("[::1]", 7897, []Endpoint{{Host: "::1", Port: 7897}}) {
+		t.Fatal("bracketed observation must match")
+	}
+	if matchesSystemProxy("::1", 7898, endpoints) {
+		t.Fatal("port must still discriminate")
+	}
+	if !matchesSystemProxy("127.0.0.1", 7897, []Endpoint{{Host: "localhost", Port: 7897}}) {
+		t.Fatal("localhost endpoint must keep matching loopback observations")
+	}
+	if matchesSystemProxy("::2", 7897, endpoints) {
+		t.Fatal("a different address must not match")
 	}
 }
 
@@ -843,5 +897,229 @@ func TestNewProxyServer_OnlyBindsLoopback(t *testing.T) {
 	}
 	if err := p.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
+	}
+}
+
+// ---------- System proxy parsing ----------
+
+func TestParseSystemProxyServer(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want []Endpoint
+	}{
+		{"127.0.0.1:7897", []Endpoint{{Host: "127.0.0.1", Port: 7897}}},
+		{"http://127.0.0.1:7897", []Endpoint{{Host: "127.0.0.1", Port: 7897}}},
+		{"[::1]:7897", []Endpoint{{Host: "::1", Port: 7897}}},
+		{"localhost:7897", []Endpoint{{Host: "localhost", Port: 7897}}},
+		{
+			"http=127.0.0.1:7897;https=127.0.0.1:7897;socks=127.0.0.1:7898",
+			[]Endpoint{{Host: "127.0.0.1", Port: 7897}, {Host: "127.0.0.1", Port: 7898}},
+		},
+		{"", []Endpoint{}},
+		{"127.0.0.1", []Endpoint{}},
+		{"127.0.0.1:0", []Endpoint{}},
+		{"127.0.0.1:70000", []Endpoint{}},
+		{"127.0.0.1:abc", []Endpoint{}},
+	}
+	for _, tc := range cases {
+		got := ParseSystemProxyServer(tc.raw)
+		if got == nil {
+			t.Fatalf("%q: result must never be nil", tc.raw)
+		}
+		if len(got) != len(tc.want) {
+			t.Fatalf("%q: got %+v want %+v", tc.raw, got, tc.want)
+		}
+		for i := range tc.want {
+			if got[i] != tc.want[i] {
+				t.Fatalf("%q: got %+v want %+v", tc.raw, got, tc.want)
+			}
+		}
+	}
+}
+
+func TestParseSystemProxyServerIsDeterministic(t *testing.T) {
+	raw := "socks=127.0.0.1:7898;http=127.0.0.1:7897;https=127.0.0.1:7897"
+	first := ParseSystemProxyServer(raw)
+	for i := 0; i < 50; i++ {
+		got := ParseSystemProxyServer(raw)
+		if len(got) != len(first) {
+			t.Fatalf("length changed: %v vs %v", got, first)
+		}
+		for j := range got {
+			if got[j] != first[j] {
+				t.Fatalf("order changed: %v vs %v", got, first)
+			}
+		}
+	}
+}
+
+// ---------- Classify: system proxy + mechanisms ----------
+
+func TestClassify_SystemProxyOnly(t *testing.T) {
+	tcp := []nettable.TCPEntry{{PID: 5, RemoteAddr: "127.0.0.1", RemotePort: 7897}}
+	got := Classify(nil, tcp, nil, 4321, ClassifyOptions{
+		SystemProxyEndpoints: []Endpoint{{Host: "127.0.0.1", Port: 7897}},
+	})
+	if got.Verdict != VerdictSystemProxyOnly || got.RecommendedLevel != LevelSystemProxy {
+		t.Fatalf("unexpected: %+v", got)
+	}
+	if got.ProxyMechanism != MechanismSystemProxy || len(got.SystemProxyTCP) != 1 {
+		t.Fatalf("mechanism/system proxy tcp wrong: %+v", got)
+	}
+	if len(got.BypassTCP) != 0 {
+		t.Fatalf("system proxy traffic must not count as bypass: %+v", got.BypassTCP)
+	}
+}
+
+func TestClassify_SystemProxyLocalhostEndpoint(t *testing.T) {
+	tcp := []nettable.TCPEntry{{PID: 5, RemoteAddr: "127.0.0.1", RemotePort: 7897}}
+	got := Classify(nil, tcp, nil, 4321, ClassifyOptions{
+		SystemProxyEndpoints: []Endpoint{{Host: "localhost", Port: 7897}},
+	})
+	if got.Verdict != VerdictSystemProxyOnly {
+		t.Fatalf("unexpected: %+v", got)
+	}
+}
+
+func TestClassify_ProbePlusSystemProxyIsMixed(t *testing.T) {
+	hits := []Hit{{Method: "GET"}}
+	tcp := []nettable.TCPEntry{
+		{PID: 1, RemoteAddr: "127.0.0.1", RemotePort: 4321},
+		{PID: 1, RemoteAddr: "127.0.0.1", RemotePort: 7897},
+	}
+	got := Classify(hits, tcp, nil, 4321, ClassifyOptions{
+		SystemProxyEndpoints: []Endpoint{{Host: "127.0.0.1", Port: 7897}},
+	})
+	if got.Verdict != VerdictMixedBypass || got.ProxyMechanism != MechanismBypass {
+		t.Fatalf("unexpected: %+v", got)
+	}
+}
+
+func TestClassify_SystemProxyPlusDirectIsMixed(t *testing.T) {
+	tcp := []nettable.TCPEntry{
+		{PID: 1, RemoteAddr: "127.0.0.1", RemotePort: 7897},
+		{PID: 1, RemoteAddr: "8.8.8.8", RemotePort: 443},
+	}
+	got := Classify(nil, tcp, nil, 4321, ClassifyOptions{
+		SystemProxyEndpoints: []Endpoint{{Host: "127.0.0.1", Port: 7897}},
+	})
+	if got.Verdict != VerdictMixedBypass {
+		t.Fatalf("unexpected: %+v", got)
+	}
+}
+
+func TestClassify_MechanismMapping(t *testing.T) {
+	hits := []Hit{{Method: "GET"}}
+	tcp := []nettable.TCPEntry{{PID: 7, RemoteAddr: "127.0.0.1", RemotePort: 12345}}
+	cases := map[string]string{
+		"":              MechanismEnv,
+		InjectEnvOnly:   MechanismEnv,
+		InjectArgOnly:   MechanismArg,
+		InjectEnvAndArg: MechanismEnvOrArg,
+	}
+	for mode, want := range cases {
+		got := Classify(hits, tcp, nil, 12345, ClassifyOptions{InjectionMode: mode})
+		if got.Verdict != VerdictProxiedOnly || got.ProxyMechanism != want {
+			t.Fatalf("mode %q: %+v", mode, got)
+		}
+	}
+}
+
+func TestClassify_SystemProxyTCPNeverNil(t *testing.T) {
+	got := Classify(nil, nil, nil, 1, ClassifyOptions{})
+	if got.SystemProxyTCP == nil {
+		t.Fatal("SystemProxyTCP must be a non-nil empty slice")
+	}
+}
+
+// ---------- Run: injection modes ----------
+
+func TestRun_ArgOnlyWithoutPlaceholderRejected(t *testing.T) {
+	_, err := Run(context.Background(), RunConfig{
+		Command:       helperCommand(),
+		InjectionMode: InjectArgOnly,
+		Duration:      time.Second,
+	})
+	if err == nil || !strings.Contains(err.Error(), "arg_only") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestRun_UnknownInjectionModeRejected(t *testing.T) {
+	if _, err := Run(context.Background(), RunConfig{Command: helperCommand(), InjectionMode: "nope"}); err == nil {
+		t.Fatal("expected error for unknown injection mode")
+	}
+}
+
+func TestRun_DefaultInjectionModeResolution(t *testing.T) {
+	if got, err := ResolveInjectionMode("", []string{"a.exe"}); err != nil || got != InjectEnvOnly {
+		t.Fatalf("got %q err %v", got, err)
+	}
+	if got, err := ResolveInjectionMode("", []string{"a.exe", "--proxy={{PROXY_URL}}"}); err != nil || got != InjectEnvAndArg {
+		t.Fatalf("got %q err %v", got, err)
+	}
+	if got, err := ResolveInjectionMode("arg_only", []string{"a.exe"}); err != nil || got != InjectArgOnly {
+		t.Fatalf("got %q err %v", got, err)
+	}
+	if _, err := ResolveInjectionMode("bogus", nil); err == nil {
+		t.Fatal("expected error")
+	}
+}
+
+func TestProbe_SystemProxyOnly_EndToEnd(t *testing.T) {
+	httpPort := newMockHTTPServer(t)
+	tcpPort := newMockTCPServer(t)
+
+	rep, err := Run(context.Background(), RunConfig{
+		Command:      helperCommand(),
+		Duration:     1500 * time.Millisecond,
+		PollInterval: 50 * time.Millisecond,
+		Env:          helperEnv("sysproxy-direct", httpPort, tcpPort),
+		SystemProxyOverride: &SystemProxyStatus{
+			Enabled:   true,
+			RawServer: "127.0.0.1:" + strconv.Itoa(tcpPort),
+			Endpoints: []Endpoint{{Host: "127.0.0.1", Port: uint16(tcpPort)}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if rep.Verdict != VerdictSystemProxyOnly || rep.RecommendedLevel != LevelSystemProxy {
+		t.Fatalf("verdict=%s level=%s hits=%d bypass=%d", rep.Verdict, rep.RecommendedLevel, rep.ProbeHits, len(rep.BypassTCP))
+	}
+	if rep.ProxyMechanism != MechanismSystemProxy || len(rep.SystemProxyTCP) == 0 {
+		t.Fatalf("mechanism=%s sysproxy tcp=%+v", rep.ProxyMechanism, rep.SystemProxyTCP)
+	}
+	if !rep.SystemProxy.Enabled {
+		t.Fatal("report must carry the system proxy snapshot")
+	}
+}
+
+func TestProbe_ArgOnly_EndToEnd(t *testing.T) {
+	httpPort := newMockHTTPServer(t)
+	tcpPort := newMockTCPServer(t)
+
+	// The positional "x" stops Go's test flag parser before the unknown
+	// --proxy-server flag, so the helper receives it in os.Args.
+	command := append(helperCommand(), "x", "--proxy-server={{PROXY_URL}}")
+
+	rep, err := Run(context.Background(), RunConfig{
+		Command:       command,
+		Duration:      1500 * time.Millisecond,
+		PollInterval:  50 * time.Millisecond,
+		InjectionMode: InjectArgOnly,
+		Env:           helperEnv("arg-proxy", httpPort, tcpPort),
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if rep.Verdict != VerdictProxiedOnly || rep.ProxyMechanism != MechanismArg {
+		t.Fatalf("verdict=%s mechanism=%s hits=%d", rep.Verdict, rep.ProxyMechanism, rep.ProbeHits)
+	}
+	if rep.InjectionMode != InjectArgOnly {
+		t.Fatalf("injection mode = %q", rep.InjectionMode)
+	}
+	if rep.ProbeHits < 1 {
+		t.Fatalf("expected probe hits, got %d", rep.ProbeHits)
 	}
 }

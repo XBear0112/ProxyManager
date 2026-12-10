@@ -259,7 +259,7 @@ func validateApp(a *AppProfile) error {
 	if a.Mode == "" {
 		a.Mode = ModeL1
 	}
-	if a.Mode != ModeL1 && a.Mode != ModeL3 && a.Mode != ModeAuto {
+	if a.Mode != ModeL1 && a.Mode != ModeL3 && a.Mode != ModeAuto && a.Mode != ModeSystem {
 		return fmt.Errorf("profile: unsupported app mode %q", a.Mode)
 	}
 	return nil

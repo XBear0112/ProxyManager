@@ -542,6 +542,27 @@ func TestAppendHistory_SameTimestampOrder(t *testing.T) {
 	}
 }
 
+func TestModeSystemAppPersistsWithoutProxy(t *testing.T) {
+	s, path := newTempStore(t)
+
+	if err := s.UpsertApp(AppProfile{ID: "sys1", Name: "Native", ExePath: `C:\app.exe`, Mode: ModeSystem}); err != nil {
+		t.Fatalf("UpsertApp(SYSTEM): %v", err)
+	}
+	got, ok := s.GetApp("sys1")
+	if !ok || got.Mode != ModeSystem || got.ProxyID != "" {
+		t.Fatalf("SYSTEM app not stored as expected: %+v ok=%v", got, ok)
+	}
+
+	reloaded, err := NewStore(path)
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	a, ok := reloaded.GetApp("sys1")
+	if !ok || a.Mode != ModeSystem || a.ProxyID != "" {
+		t.Fatalf("SYSTEM app not restored: %+v ok=%v", a, ok)
+	}
+}
+
 func ids(entries []ProbeHistoryEntry) []string {
 	out := make([]string, 0, len(entries))
 	for _, e := range entries {

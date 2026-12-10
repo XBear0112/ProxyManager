@@ -11,7 +11,8 @@ coverage.*
 
 # Wails build & frontend artifacts
 /build/bin/
-/frontend/dist/
+/frontend/dist/*
+!/frontend/dist/.gitkeep
 /frontend/node_modules/
 
 # Runtime / local user data

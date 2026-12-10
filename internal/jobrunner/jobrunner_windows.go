@@ -46,6 +46,10 @@ var (
 	procCloseHandle                = kernel32.NewProc("CloseHandle")
 )
 
+// ProxyURLPlaceholder is the single source of truth for the argument token
+// replaced by the local proxy URL before a target is launched.
+const ProxyURLPlaceholder = "{{PROXY_URL}}"
+
 // LaunchConfig describes one L1 launch: the target command plus the
 // environment / working directory overrides injected into the child.
 type LaunchConfig struct {
@@ -54,6 +58,14 @@ type LaunchConfig struct {
 	ProxyURL string
 	NoProxy  string
 	Env      map[string]string
+
+	// SkipEnvProxy disables the automatic HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/
+	// NO_PROXY injection and removes any inherited proxy variable first, so an
+	// arg_only probe cannot be polluted by the parent shell.
+	SkipEnvProxy bool
+	// SkipArgExpand keeps {{PROXY_URL}} untouched in the arguments, so an
+	// env_only probe really offers the proxy through the environment only.
+	SkipArgExpand bool
 }
 
 // Runner owns a Windows Job Object plus the root process handle.
@@ -169,17 +181,24 @@ func Start(cfg LaunchConfig) (*Runner, error) {
 	// win regardless of key casing, so it is never folded into the same map
 	// as the defaults (that would make the winner depend on map iteration
 	// order).
+	base := os.Environ()
 	proxyDefaults := make(map[string]string, 4)
-	if cfg.ProxyURL != "" {
-		proxyDefaults["HTTP_PROXY"] = cfg.ProxyURL
-		proxyDefaults["HTTPS_PROXY"] = cfg.ProxyURL
-		proxyDefaults["ALL_PROXY"] = cfg.ProxyURL
-	}
-	if cfg.NoProxy != "" {
-		proxyDefaults["NO_PROXY"] = cfg.NoProxy
+	if cfg.SkipEnvProxy {
+		// Strip inherited proxies first; cfg.Env is still applied last and can
+		// therefore set any of them explicitly.
+		base = StripEnvKeys(base, "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY")
+	} else {
+		if cfg.ProxyURL != "" {
+			proxyDefaults["HTTP_PROXY"] = cfg.ProxyURL
+			proxyDefaults["HTTPS_PROXY"] = cfg.ProxyURL
+			proxyDefaults["ALL_PROXY"] = cfg.ProxyURL
+		}
+		if cfg.NoProxy != "" {
+			proxyDefaults["NO_PROXY"] = cfg.NoProxy
+		}
 	}
 
-	block := envBlockUTF16(MergeEnv(os.Environ(), proxyDefaults, cfg.Env))
+	block := envBlockUTF16(MergeEnv(base, proxyDefaults, cfg.Env))
 
 	job, err := createJobObject()
 	if err != nil {
@@ -202,7 +221,11 @@ func Start(cfg LaunchConfig) (*Runner, error) {
 		return nil, fmt.Errorf("jobrunner: SetInformationJobObject: %w", err)
 	}
 
-	cmdLine, err := windows.UTF16PtrFromString(windows.ComposeCommandLine(ExpandArgs(cfg.Command, cfg.ProxyURL)))
+	command := cfg.Command
+	if !cfg.SkipArgExpand {
+		command = ExpandArgs(cfg.Command, cfg.ProxyURL)
+	}
+	cmdLine, err := windows.UTF16PtrFromString(windows.ComposeCommandLine(command))
 	if err != nil {
 		_ = r.Close()
 		return nil, fmt.Errorf("jobrunner: command line: %w", err)
@@ -266,7 +289,7 @@ func ExpandArgs(command []string, proxyURL string) []string {
 		return out
 	}
 	for i := 1; i < len(out); i++ {
-		out[i] = strings.ReplaceAll(out[i], "{{PROXY_URL}}", proxyURL)
+		out[i] = strings.ReplaceAll(out[i], ProxyURLPlaceholder, proxyURL)
 	}
 	return out
 }

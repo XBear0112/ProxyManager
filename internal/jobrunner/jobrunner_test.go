@@ -5,6 +5,7 @@ package jobrunner
 import (
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -153,6 +154,16 @@ func TestHelperProcess(t *testing.T) {
 		time.Sleep(60 * time.Second)
 	case "sleep":
 		time.Sleep(60 * time.Second)
+	case "dump-env":
+		_ = os.WriteFile(os.Getenv("JOBRUNNER_OUT"),
+			[]byte(os.Getenv("HTTP_PROXY")+"|"+os.Getenv("HTTPS_PROXY")+"|"+os.Getenv("ALL_PROXY")), 0o600)
+		os.Exit(0)
+	case "dump-no-proxy":
+		_ = os.WriteFile(os.Getenv("JOBRUNNER_OUT"), []byte(os.Getenv("NO_PROXY")), 0o600)
+		os.Exit(0)
+	case "dump-args":
+		_ = os.WriteFile(os.Getenv("JOBRUNNER_OUT"), []byte(strings.Join(os.Args[1:], " ")), 0o600)
+		os.Exit(0)
 	}
 	os.Exit(0)
 }
@@ -286,5 +297,128 @@ func TestRunner_JobObjectTracksTreeAndKillsOnClose(t *testing.T) {
 		if !processTerminated(pid) {
 			t.Fatalf("pid %d survived job close", pid)
 		}
+	}
+}
+
+func TestStripEnvKeys_CaseInsensitive(t *testing.T) {
+	base := []string{
+		"PATH=C:\\bin",
+		"http_proxy=http://a",
+		"HTTP_PROXY=http://b",
+		"HTTPS_PROXY=http://c",
+		"ALL_PROXY=socks5://d",
+		"NO_PROXY=localhost",
+		"FOO=1",
+	}
+	got := StripEnvKeys(base, "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")
+	if len(got) != 3 || !contains(got, "PATH=C:\\bin") || !contains(got, "NO_PROXY=localhost") || !contains(got, "FOO=1") {
+		t.Fatalf("unexpected result: %v", got)
+	}
+	for _, kv := range got {
+		lower := strings.ToLower(kv)
+		if strings.HasPrefix(lower, "http_proxy=") || strings.HasPrefix(lower, "https_proxy=") || strings.HasPrefix(lower, "all_proxy=") {
+			t.Fatalf("proxy key survived: %q", kv)
+		}
+	}
+	if len(base) != 7 {
+		t.Fatal("input slice must not be mutated")
+	}
+}
+
+func TestStripEnvKeys_ThenEnvLayerCanOverride(t *testing.T) {
+	base := []string{"http_proxy=http://inherited"}
+	got := MergeEnv(StripEnvKeys(base, "HTTP_PROXY"), nil, map[string]string{"HTTP_PROXY": "http://explicit"})
+	if len(got) != 1 || got[0] != "HTTP_PROXY=http://explicit" {
+		t.Fatalf("cfg.Env must win after stripping: %v", got)
+	}
+}
+
+func TestStart_SkipEnvProxyStripsInheritedProxy(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "env.txt")
+	t.Setenv("HTTP_PROXY", "http://inherited")
+	t.Setenv("HTTPS_PROXY", "http://inherited")
+	t.Setenv("ALL_PROXY", "http://inherited")
+
+	r, err := Start(LaunchConfig{
+		Command:      []string{exePath(), "-test.run=^TestHelperProcess$"},
+		ProxyURL:     "http://127.0.0.1:1",
+		SkipEnvProxy: true,
+		Env: map[string]string{
+			"JOBRUNNER_HELPER": "1",
+			"JOBRUNNER_MODE":   "dump-env",
+			"JOBRUNNER_OUT":    out,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer r.Close()
+	if _, err := r.WaitExit(10 * time.Second); err != nil {
+		t.Fatalf("WaitExit: %v", err)
+	}
+	data, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatalf("read dump: %v", err)
+	}
+	if string(data) != "||" {
+		t.Fatalf("proxy env leaked into child: %q", data)
+	}
+}
+
+func TestStart_SkipEnvProxyStripsInheritedNoProxy(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "noproxy.txt")
+	t.Setenv("NO_PROXY", "localhost,127.0.0.1")
+
+	r, err := Start(LaunchConfig{
+		Command:      []string{exePath(), "-test.run=^TestHelperProcess$"},
+		ProxyURL:     "http://127.0.0.1:1",
+		SkipEnvProxy: true,
+		Env: map[string]string{
+			"JOBRUNNER_HELPER": "1",
+			"JOBRUNNER_MODE":   "dump-no-proxy",
+			"JOBRUNNER_OUT":    out,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer r.Close()
+	if _, err := r.WaitExit(10 * time.Second); err != nil {
+		t.Fatalf("WaitExit: %v", err)
+	}
+	data, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatalf("read dump: %v", err)
+	}
+	if string(data) != "" {
+		t.Fatalf("inherited NO_PROXY leaked into child: %q", data)
+	}
+}
+
+func TestStart_SkipArgExpandKeepsPlaceholder(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "args.txt")
+	r, err := Start(LaunchConfig{
+		Command:       []string{exePath(), "-test.run=^TestHelperProcess$", "x", "--proxy-server={{PROXY_URL}}"},
+		ProxyURL:      "http://127.0.0.1:1",
+		SkipArgExpand: true,
+		Env: map[string]string{
+			"JOBRUNNER_HELPER": "1",
+			"JOBRUNNER_MODE":   "dump-args",
+			"JOBRUNNER_OUT":    out,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer r.Close()
+	if _, err := r.WaitExit(10 * time.Second); err != nil {
+		t.Fatalf("WaitExit: %v", err)
+	}
+	data, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatalf("read dump: %v", err)
+	}
+	if !strings.Contains(string(data), "--proxy-server={{PROXY_URL}}") {
+		t.Fatalf("placeholder was expanded: %q", data)
 	}
 }
