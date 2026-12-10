@@ -42,6 +42,8 @@ func run() error {
 		quitting  atomic.Bool
 		trayMu    sync.Mutex
 		trayInst  *tray.Tray
+		ctxMu     sync.Mutex
+		appCtx    context.Context
 		closeTray = func() {
 			trayMu.Lock()
 			t := trayInst
@@ -65,6 +67,16 @@ func run() error {
 		}
 		closeTray()
 		wailsruntime.Quit(ctx)
+	}
+
+	// bringToFront 將主視窗穩定帶到前景：從托盤還原或第二實例被攔截時，
+	// 僅 WindowShow/WindowUnminimise 在某些前景鎖定情境下不足以浮現，
+	// 因此額外快速切換 AlwaysOnTop 讓視窗確實取得焦點。
+	bringToFront := func(ctx context.Context) {
+		wailsruntime.WindowShow(ctx)
+		wailsruntime.WindowUnminimise(ctx)
+		wailsruntime.WindowSetAlwaysOnTop(ctx, true)
+		wailsruntime.WindowSetAlwaysOnTop(ctx, false)
 	}
 
 	svc, err := app.NewService(store, app.Options{
@@ -94,10 +106,13 @@ func run() error {
 		OnStartup: func(ctx context.Context) {
 			svc.Startup(ctx)
 
+			ctxMu.Lock()
+			appCtx = ctx
+			ctxMu.Unlock()
+
 			t, terr := tray.Start("ProxyManager", tray.Callbacks{
 				OnShow: func() {
-					wailsruntime.WindowShow(ctx)
-					wailsruntime.WindowUnminimise(ctx)
+					bringToFront(ctx)
 				},
 				OnHide: func() {
 					wailsruntime.WindowHide(ctx)
@@ -125,5 +140,16 @@ func run() error {
 			svc.Shutdown(ctx)
 		},
 		Bind: []any{svc},
+		SingleInstanceLock: &options.SingleInstanceLock{
+			UniqueId: "com.proxymanager.app",
+			OnSecondInstanceLaunch: func(_ options.SecondInstanceData) {
+				ctxMu.Lock()
+				c := appCtx
+				ctxMu.Unlock()
+				if c != nil {
+					bringToFront(c)
+				}
+			},
+		},
 	})
 }

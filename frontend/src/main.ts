@@ -209,7 +209,7 @@ function openAppModal(existing: profile.AppProfile | null): void {
   const modeSel = select(
     [
       ["L1", "L1（免管理員，參數＋環境變數）"],
-      ["SYSTEM", "原生啟動（跟隨系統代理，免綁定節點）"],
+      ["SYSTEM", "原生啟動（跟隨 Windows 系統代理）"],
       ["L3", "L3（將於 M3 啟用）"],
     ],
     existing?.mode ?? "L1",
@@ -224,8 +224,16 @@ function openAppModal(existing: profile.AppProfile | null): void {
     field("可執行檔路徑", el("div", { class: "inline" }, exe, browse)),
     field("啟動參數", args, "每行一個參數；支援 {{PROXY_URL}} 佔位符，啟動時會替換成實際代理 URL"),
     field("工作目錄", workDir),
-    field("綁定代理節點", proxySel, "L1 模式需綁定代理節點；原生啟動模式免綁定"),
-    field("運行模式", modeSel, "L1 需綁定代理節點；原生啟動跟隨 Windows 系統代理、免綁定；L3 將於 M3 啟用"),
+    field(
+      "綁定代理節點",
+      proxySel,
+      "原生啟動無需在 ProxyManager 綁定節點，將直接跟隨 Windows 系統代理（系統代理開啟就走系統代理，關閉就直連）；L1 則強制透過所選代理節點獨立運作。",
+    ),
+    field(
+      "運行模式",
+      modeSel,
+      "L1 強制透過所選代理節點獨立運作；原生啟動無需在 ProxyManager 綁定節點，將直接跟隨 Windows 系統代理（系統代理開啟就走系統代理，關閉就直連）；L3 將於 M3 啟用。",
+    ),
     field("NO_PROXY", noProxy),
     field("額外環境變數", extraEnv, "KEY=VALUE，每行一組"),
   );
@@ -259,6 +267,46 @@ function openAppModal(existing: profile.AppProfile | null): void {
       toast("儲存失敗：" + errText(e), "err");
     }
   });
+}
+
+// updateAppInline 從軟體清單就地改寫單一欄位：保留該軟體所有既有欄位，
+// 僅套用 patch，成功後重新拉取並重繪，失敗則重繪還原下拉選單原值。
+async function updateAppInline(
+  a: profile.AppProfile,
+  patch: Partial<{ mode: string; proxy_id: string }>,
+  okMsg: string,
+): Promise<void> {
+  const payload = new profile.AppProfile({
+    id: a.id,
+    name: a.name,
+    exe_path: a.exe_path,
+    args: a.args ?? [],
+    work_dir: a.work_dir ?? "",
+    proxy_id: a.proxy_id ?? "",
+    mode: a.mode ?? "",
+    no_proxy: a.no_proxy ?? "",
+    extra_env: a.extra_env ?? {},
+    l3_dir_whitelist: a.l3_dir_whitelist ?? [],
+    last_verdict: a.last_verdict ?? "",
+    ...patch,
+  });
+  try {
+    await Service.SaveApp(payload);
+    toast(okMsg, "ok");
+    await refreshAll();
+    render();
+  } catch (e) {
+    toast("更新失敗：" + errText(e), "err");
+    render();
+  }
+}
+
+// recommendedMode 把上次繞過探測判決映射成建議啟動模式；無法判斷時回傳 null。
+function recommendedMode(verdict: string): { mode: string; label: string } | null {
+  if (verdict === "PROXIED_ONLY") return { mode: "L1", label: "建議：L1" };
+  if (verdict === "SYSTEM_PROXY_ONLY") return { mode: "SYSTEM", label: "建議：原生" };
+  if (verdict === "DIRECT_BYPASS" || verdict === "MIXED_BYPASS") return { mode: "L3", label: "建議：L3" };
+  return null;
 }
 
 function renderApps(host: HTMLElement): void {
@@ -320,23 +368,68 @@ function renderApps(host: HTMLElement): void {
       });
     });
 
+    // 代理節點欄：原生啟動不綁定節點，直接顯示跟隨系統代理的標籤。
+    let proxyCell: HTMLElement;
+    if (isSystem) {
+      proxyCell = el(
+        "span",
+        { class: "tag sys", title: "系統代理開啟就走系統代理，關閉就直連" },
+        "跟隨系統代理",
+      );
+    } else {
+      const proxySel = select(
+        [["", "（未綁定）"], ...state.proxies.map((p) => [p.id, p.name] as [string, string])],
+        a.proxy_id ?? "",
+      );
+      proxySel.className = "inline-select";
+      proxySel.title = proxy ? proxy.name + " (" + proxy.protocol + "://" + proxy.host + ":" + proxy.port + ")" : "選擇此軟體要綁定的代理節點";
+      proxySel.addEventListener("change", () => {
+        proxySel.disabled = true;
+        void updateAppInline(a, { proxy_id: proxySel.value }, "已更新「" + a.name + "」的代理節點");
+      });
+      proxyCell = proxySel;
+    }
+
+    // 模式欄：行內下拉，選完即時儲存；AUTO 非本階段選項但既有資料不可悄悄遺失。
+    const modeOptions: Array<[string, string]> = [
+      ["L1", "L1 代理"],
+      ["SYSTEM", "原生 · 系統代理"],
+      ["L3", "L3（M3）"],
+    ];
+    if (a.mode === "AUTO") modeOptions.push(["AUTO", "AUTO（舊設定）"]);
+    const modeSel = select(modeOptions, a.mode);
+    modeSel.className = "inline-select";
+    modeSel.title = "切換啟動模式：L1 強制走所選代理節點；原生啟動跟隨 Windows 系統代理；L3 將於 M3 啟用";
+    modeSel.addEventListener("change", () => {
+      modeSel.disabled = true;
+      const next = modeSel.value;
+      const msg = next === "SYSTEM" ? "已將「" + a.name + "」設為原生啟動（跟隨 Windows 系統代理）" : "已將「" + a.name + "」設為 " + next;
+      void updateAppInline(a, { mode: next }, msg);
+    });
+
+    // 上次判決欄：顯示判決，並在與建議模式不一致時提供一鍵套用。
+    const verdictCell = el("div", { class: "verdict-cell" }, a.last_verdict ? verdictTag(a.last_verdict) : el("span", { class: "tag muted" }, "未探測"));
+    const rec = recommendedMode(a.last_verdict ?? "");
+    if (rec !== null && rec.mode !== a.mode) {
+      const applyText = rec.mode === "SYSTEM" ? "套用：原生" : rec.mode === "L1" ? "套用：L1" : "設為 L3（M3）";
+      const applyBtn = el("button", { class: "btn tiny suggest", title: rec.label }, applyText);
+      applyBtn.addEventListener("click", () => {
+        applyBtn.disabled = true;
+        const msg = rec.mode === "SYSTEM" ? "已依探測建議將「" + a.name + "」設為原生啟動" : "已依探測建議將「" + a.name + "」設為 " + rec.mode;
+        void updateAppInline(a, { mode: rec.mode }, msg);
+      });
+      verdictCell.append(applyBtn);
+    }
+
     body.append(
       el(
         "tr",
         null,
         el("td", null, a.name),
         el("td", { class: "mono" }, a.exe_path),
-        el("td", null, proxy ? proxy.name : el("span", { class: "tag muted" }, "未綁定")),
-        el(
-          "td",
-          null,
-          a.mode === "L3"
-            ? el("span", { class: "tag l3" }, "L3 · M3 啟用")
-            : isSystem
-              ? el("span", { class: "tag sys" }, "原生 · 系統代理")
-              : el("span", { class: "tag l1" }, a.mode),
-        ),
-        el("td", null, a.last_verdict ? verdictTag(a.last_verdict) : el("span", { class: "tag muted" }, "未探測")),
+        el("td", null, proxyCell),
+        el("td", null, modeSel),
+        el("td", null, verdictCell),
         el("td", { class: "actions" }, launch, probeBtn, edit, del),
       ),
     );

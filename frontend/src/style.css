@@ -95,6 +95,25 @@ td.actions { white-space: nowrap; }
 td.actions .btn { margin-right: 6px; padding: 5px 10px; font-size: 12px; }
 .empty { padding: 26px; text-align: center; color: var(--muted); }
 
+/* 行內下拉：軟體清單就地切換代理節點／啟動模式 */
+.inline-select {
+  max-width: 170px; width: 100%;
+  background: #0d1117; color: var(--text);
+  border: 1px solid var(--line); border-radius: 6px;
+  padding: 4px 8px; font-size: 12.5px; font-family: inherit;
+  cursor: pointer;
+}
+.inline-select:hover { border-color: #3d4b5e; }
+.inline-select:focus { outline: none; border-color: var(--accent); }
+.inline-select:disabled { opacity: .5; cursor: not-allowed; }
+
+/* 上次判決欄：判決標籤與一鍵套用按鈕同列，空間不足時換行 */
+.verdict-cell { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+
+.btn.tiny { padding: 3px 8px; font-size: 11.5px; border-radius: 6px; white-space: nowrap; }
+.btn.suggest { color: #56d4dd; border-color: #1b5c66; background: #0d2529; }
+.btn.suggest:hover { background: #103238; border-color: #27808d; }
+
 .tag { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 600; border: 1px solid var(--line); }
 .tag.ok { color: var(--ok); border-color: #1f5d2b; background: #102417; }
 .tag.bad { color: var(--bad); border-color: #5a2b28; background: #2a1513; }
