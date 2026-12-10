@@ -108,7 +108,7 @@ td.actions .btn { margin-right: 6px; padding: 5px 10px; font-size: 12px; }
 .inline-select:disabled { opacity: .5; cursor: not-allowed; }
 
 /* 上次判決欄：判決標籤與一鍵套用按鈕同列，空間不足時換行 */
-.verdict-cell { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.verdict-cell { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
 
 .btn.tiny { padding: 3px 8px; font-size: 11.5px; border-radius: 6px; white-space: nowrap; }
 .btn.suggest { color: #56d4dd; border-color: #1b5c66; background: #0d2529; }
@@ -181,3 +181,36 @@ td.actions .btn { margin-right: 6px; padding: 5px 10px; font-size: 12px; }
 .kv { display: grid; grid-template-columns: 130px 1fr; gap: 6px 12px; font-size: 13px; }
 .kv .k { color: var(--muted); }
 .kv .v { font-family: var(--mono); }
+
+/* 表格捲動容器：窄視窗改為橫向捲動，避免被 .card { overflow: hidden } 裁切 */
+.table-wrap { width: 100%; overflow-x: auto; }
+
+/* 軟體清單：固定欄寬的零跳動佈局（第 2–5 欄鎖定，第 1 欄吃滿剩餘空間） */
+table.apps-table { table-layout: fixed; min-width: 820px; }
+table.apps-table th, table.apps-table td { padding: 9px 8px; vertical-align: middle; }
+table.apps-table th:nth-child(1), table.apps-table td:nth-child(1) { min-width: 180px; }
+table.apps-table th:nth-child(2) { width: 142px; }
+table.apps-table th:nth-child(3) { width: 148px; }
+table.apps-table th:nth-child(4) { width: 156px; }
+table.apps-table th:nth-child(5) { width: 228px; }
+
+.app-cell { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.app-name {
+  font-size: 13.5px; font-weight: 700;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.app-path {
+  font-family: var(--mono); font-size: 11.5px; color: var(--muted);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+
+table.apps-table .inline-select { width: 100%; max-width: none; height: 30px; }
+
+/* SYSTEM 模式：不綁定節點，改用與下拉同高的標籤，L1 ↔ SYSTEM 切換零跳動 */
+.tag.sys.proxy-pill {
+  display: inline-flex; align-items: center; height: 30px;
+  white-space: nowrap;
+}
+
+.row-actions { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+table.apps-table td.actions .btn { margin-right: 0; padding: 5px 8px; }

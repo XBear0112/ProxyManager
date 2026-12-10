@@ -105,14 +105,17 @@ export function select(options: Array<[string, string]>, value: string): HTMLSel
   return s;
 }
 
-export function table(headers: string[]): { root: HTMLElement; body: HTMLTableSectionElement } {
+// table 回傳 .table-wrap 捲動容器：視窗窄於表格最小寬度時改為平滑橫向捲動，
+// 不會被 .card { overflow: hidden } 裁掉右側按鈕。tableClass 可選，用於精準鎖定欄寬。
+export function table(headers: string[], tableClass?: string): { root: HTMLElement; body: HTMLTableSectionElement } {
   const body = el("tbody");
-  const root = el(
+  const tbl = el(
     "table",
-    null,
+    tableClass ? { class: tableClass } : null,
     el("thead", null, el("tr", null, ...headers.map((h) => el("th", null, h)))),
     body,
   );
+  const root = el("div", { class: "table-wrap" }, tbl);
   return { root, body };
 }
 

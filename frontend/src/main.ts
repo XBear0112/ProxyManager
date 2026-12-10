@@ -314,9 +314,9 @@ function renderApps(host: HTMLElement): void {
   add.addEventListener("click", () => openAppModal(null));
   host.append(pageHead("軟體清單", "管理要套用代理的軟體，並一鍵以 L1 免管理員模式啟動。", add));
 
-  const { root: t, body } = table(["名稱", "執行檔", "代理節點", "模式", "上次判決", "操作"]);
+  const { root: t, body } = table(["軟體", "模式", "代理節點", "上次判決", "操作"], "apps-table");
   if (state.apps.length === 0) {
-    body.append(el("tr", null, el("td", { class: "empty", colspan: "6" }, "尚未建立任何軟體，點右上角新增。")));
+    body.append(el("tr", null, el("td", { class: "empty", colspan: "5" }, "尚未建立任何軟體，點右上角新增。")));
   }
   for (const a of state.apps) {
     const proxy = state.proxies.find((p) => p.id === a.proxy_id);
@@ -324,7 +324,7 @@ function renderApps(host: HTMLElement): void {
     const isL3 = a.mode === "L3";
     const launch = el("button", { class: "btn primary" }, isSystem ? "原生啟動" : isL3 ? "L3（M3）" : "L1 啟動");
     if (isL3) launch.disabled = true;
-    const probeBtn = el("button", { class: "btn" }, "探測繞過");
+    const probeBtn = el("button", { class: "btn", title: "探測繞過" }, "探測");
     const edit = el("button", { class: "btn" }, "編輯");
     const del = el("button", { class: "btn danger" }, "刪除");
 
@@ -373,7 +373,7 @@ function renderApps(host: HTMLElement): void {
     if (isSystem) {
       proxyCell = el(
         "span",
-        { class: "tag sys", title: "系統代理開啟就走系統代理，關閉就直連" },
+        { class: "tag sys proxy-pill", title: "系統代理開啟就走系統代理，關閉就直連" },
         "跟隨系統代理",
       );
     } else {
@@ -421,16 +421,26 @@ function renderApps(host: HTMLElement): void {
       verdictCell.append(applyBtn);
     }
 
+    // 名稱與完整路徑合併為單一「軟體」欄的垂直兩行；路徑以 title 保留全文供懸停檢視，
+    // 讓下拉切換模式／節點時列高與欄寬都不再變動。
     body.append(
       el(
         "tr",
         null,
-        el("td", null, a.name),
-        el("td", { class: "mono" }, a.exe_path),
-        el("td", null, proxyCell),
+        el(
+          "td",
+          null,
+          el(
+            "div",
+            { class: "app-cell" },
+            el("div", { class: "app-name", title: a.name }, a.name),
+            el("div", { class: "app-path", title: a.exe_path }, a.exe_path),
+          ),
+        ),
         el("td", null, modeSel),
+        el("td", null, proxyCell),
         el("td", null, verdictCell),
-        el("td", { class: "actions" }, launch, probeBtn, edit, del),
+        el("td", { class: "actions" }, el("div", { class: "row-actions" }, launch, probeBtn, edit, del)),
       ),
     );
   }
