@@ -72,3 +72,21 @@
 - **修复**：`internal/l3/preflight_windows.go:50-55` 改為僅依 SCM 服務／註冊表鍵判為已安裝、殘留 `ndisrd.sys` 改報未安裝；`internal/l3/installer.go:205-256,661-715` 新增語系無關 `parsePnputilNdisrdDrivers`（依 `len("：")` 正確步進）與單次 UAC `sc.exe stop/delete ndisrd` → `pnputil /delete-driver oemXX.inf /uninstall /force` → 刪除殘留 `ndisrd.sys`；`frontend/src/main.ts:132-150,1611-1647` 加入狀態比對跳過無謂重繪與同分頁 `scrollTop` 保存還原。
 - **预防**：Windows 驅動安裝／卸載需同時考量 `Uninstall` 登錄檔、SCM 服務與 `pnputil` Driver Store 三層；對包含非 ASCII 符號呼叫 `strings.IndexAny` 必須用 `utf8.DecodeRuneInString` 或實際 `len(sep)` 切片並以全形字元寫測試；任何定時輪詢重繪須先比對狀態並保留容器捲動位置。自動化防線：`internal/l3/installer_test.go`（`TestParsePnputilNdisrdDrivers`、`TestInspectAndUninstallDriverStoreOnly`、`TestUninstallProxiFyrePlusDriverStoreOrder`）。
 - **影响范围**：`internal/l3`、`frontend/src/main.ts`、Windows 驅動卸載、UTF-8 解析、前端捲動體驗
+
+### [2026-12-11] `signal.NotifyContext` 正常退出誤觸發收尾 & `WaitForSingleObject(INFINITE)` 句柄洩漏
+
+- **状态**：已闭环
+- **现象**：(1) `main.go` 使用 `signal.NotifyContext` 搭配 `defer stopSignals()` 監聽 `SIGINT`/`SIGTERM`，正常退出 `wails.Run` 時 `stopSignals()` 也會取消 `sigCtx`，喚醒背景 goroutine 誤觸發 `quitFunc` 或併發 `Shutdown`；(2) `l3.RunWatchdog` 在背景 goroutine 呼叫 `WaitForSingleObject(h, INFINITE)`，正常收到 `CANCEL` 早退時該 goroutine 永久阻塞並洩漏 Win32 行程句柄。
+- **根因**：(1) Go 標準庫 `signal.NotifyContext` 的 `stop()` 不僅註銷訊號投遞，還會主動取消回傳的 `ctx`，無法區分「收到訊號」與「正常結束」；(2) 無取消事件的無限期 Win32 阻塞等待在呼叫端早退時無法喚醒釋放資源。
+- **修复**：`main.go:104-120,220-231,292` 改為 `signal.Notify` + 獨立 `done` channel 的 `startSignalWatcher`，正常結束僅 `signal.Stop` 並關閉 `done` 而不觸發回呼；`internal/l3/watchdog_windows.go:197-237` 改用 `windows.CreateEvent` + `WaitForMultipleObjects([]Handle{procHandle, stopEvt})` 並於 `defer` 喚醒收斂且關閉所有句柄。
+- **预防**：凡需區分「OS 訊號觸發」與「主流程正常結束」，一律使用 `signal.Notify` + 獨立 `done` channel 而非 `signal.NotifyContext`；凡於 goroutine 中對 Win32 句柄做長期等待，一律搭配停止事件與 `WaitForMultipleObjects` 並於返回前收斂。自動化防線：`main_test.go`（`TestStartSignalWatcherDoesNotFireOnNormalStop`）與 `internal/l3/watchdog_test.go`（`TestRunWatchdogNormalCancelConvergesWithoutLeak`）。
+- **影响范围**：`main.go`、`internal/l3/watchdog_windows.go`、Windows 生命週期與句柄收斂
+
+### [2026-12-11] Win32 `CREATE_NEW_PROCESS_GROUP` 預設禁用 `Ctrl+C` 且缺 `CREATE_NO_WINDOW` 導致背景引擎彈黑框
+
+- **状态**：已闭环
+- **现象**：GUI 啟動 L3 時彈出可見的 `ProxiFyre.exe` 黑色主控台視窗（畫面印著「Press Ctrl+C to stop」），但使用者按下 `Ctrl+C` 完全無反應；且目標單體軟體關閉後 L3 會話未隨之結束。
+- **根因**：(1) Win32 `CreateProcess` 指定 `CREATE_NEW_PROCESS_GROUP`（`0x00000200`）時，核心會對新進程自動呼叫 `SetConsoleCtrlHandler(NULL, TRUE)` 而**停用 `Ctrl+C`**；GUI 子系統進程又未附帶 `CREATE_NO_WINDOW`（`0x08000000`），導致系統為背景引擎配置了可見卻無法以 `Ctrl+C` 關閉的黑框；(2) `watchL3` 原本在目標退出後僅釋放句柄而未撤銷規則。
+- **修复**：`internal/jobrunner/jobrunner_windows.go:73-87` 新增 `LaunchConfig.HideWindow`（啟用 `CREATE_NO_WINDOW`）；`internal/l3/proxifyre.go:346` 啟動 `ProxiFyre.exe` 時指定 `HideWindow: true` 靜默運行；`internal/app/service.go:1017-1075` 改寫 `watchL3` 於目標 Job 行程樹全部清空後自動撤銷 L3 規則（單規則停止並還原設定、多規則熱更新），「僅規則」維持常駐。
+- **预防**：凡從 GUI 啟動內部背景 CLI 引擎（如 `ProxiFyre.exe`、`--l3-watchdog`）一律加上 `CREATE_NO_WINDOW` 靜默啟動，避免向使用者暴露 `CREATE_NEW_PROCESS_GROUP` 禁用 `Ctrl+C` 的殘缺主控台。自動化防線：`internal/jobrunner/jobrunner_test.go`（`TestCreationFlags_HideWindowTogglesCreateNoWindow`）、`internal/l3/l3_test.go`（`TestApplyStartsProxiFyreHidden`）、`internal/app/service_test.go`（`TestLaunchAppL3HappyPathAndAutoStopOnExit`、`TestLaunchAppL3WaitsForJobTreeBeforeAutoStop`）。
+- **影响范围**：`internal/jobrunner`、`internal/l3`、`internal/app`、Windows `CreateProcess` 視窗與訊號旗標

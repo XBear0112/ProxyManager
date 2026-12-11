@@ -3,6 +3,7 @@
 package jobrunner
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -108,6 +109,42 @@ func TestRunner_WaitExitNegativeTimeoutDoesNotBlock(t *testing.T) {
 	}
 }
 
+func TestCreationFlags_HideWindowTogglesCreateNoWindow(t *testing.T) {
+	if flags := creationFlags(false); flags&createNoWindow != 0 {
+		t.Fatalf("HideWindow=false must not set CREATE_NO_WINDOW, got %#x", flags)
+	}
+	flags := creationFlags(true)
+	if flags&createNoWindow == 0 {
+		t.Fatalf("HideWindow=true must set CREATE_NO_WINDOW, got %#x", flags)
+	}
+	if flags&uint32(createSuspended|createUnicodeEnvironment|createNewProcessGroup) != uint32(createSuspended|createUnicodeEnvironment|createNewProcessGroup) {
+		t.Fatalf("base flags must be preserved, got %#x", flags)
+	}
+}
+
+func TestStart_HideWindowLaunchesAndExits(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "hidden.txt")
+	r, err := Start(LaunchConfig{
+		Command:    []string{exePath(), "-test.run=^TestHelperProcess$"},
+		HideWindow: true,
+		Env: map[string]string{
+			"JOBRUNNER_HELPER": "1",
+			"JOBRUNNER_MODE":   "dump-args",
+			"JOBRUNNER_OUT":    out,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Start(HideWindow): %v", err)
+	}
+	defer r.Close()
+	if exited, err := r.WaitExit(10 * time.Second); err != nil || !exited {
+		t.Fatalf("hidden helper must run and exit (exited=%v err=%v)", exited, err)
+	}
+	if _, err := os.ReadFile(out); err != nil {
+		t.Fatalf("hidden helper did not produce output: %v", err)
+	}
+}
+
 func contains(list []string, want string) bool {
 	for _, v := range list {
 		if v == want {
@@ -145,6 +182,29 @@ func TestHelperProcess(t *testing.T) {
 		return
 	}
 	switch os.Getenv("JOBRUNNER_MODE") {
+	case "tree-parent":
+		r, err := Start(LaunchConfig{
+			Command: []string{exePath(), "-test.run=^TestHelperProcess$"},
+			Env: map[string]string{
+				"JOBRUNNER_HELPER": "1",
+				"JOBRUNNER_MODE":   "spawn-child",
+			},
+		})
+		if err != nil {
+			os.Exit(4)
+		}
+		var pids []uint32
+		deadline := time.Now().Add(20 * time.Second)
+		for time.Now().Before(deadline) {
+			pids, _ = r.ListPIDs()
+			if len(pids) >= 2 {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		buf, _ := json.Marshal(pids)
+		_ = os.WriteFile(os.Getenv("JOBRUNNER_OUT"), buf, 0o600)
+		time.Sleep(120 * time.Second)
 	case "spawn-child":
 		cmd := exec.Command(exePath(), "-test.run=^TestHelperProcess$")
 		cmd.Env = append(os.Environ(), "JOBRUNNER_HELPER=1", "JOBRUNNER_MODE=sleep")
@@ -422,3 +482,62 @@ func TestStart_SkipArgExpandKeepsPlaceholder(t *testing.T) {
 		t.Fatalf("placeholder was expanded: %q", data)
 	}
 }
+
+// TestHardKillParentKillsJobTree 以真實 OS 級強殺驗證零殘留：
+// 父測試進程用 jobrunner.Start 拉起會再產子進程的 spawn-child，
+// 父進程被 TerminateProcess 強殺後，父、子、孫必須全部終止。
+func TestHardKillParentKillsJobTree(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "tree.json")
+	cmd := exec.Command(exePath(), "-test.run=^TestHelperProcess$")
+	cmd.Env = append(os.Environ(),
+		"JOBRUNNER_HELPER=1",
+		"JOBRUNNER_MODE=tree-parent",
+		"JOBRUNNER_OUT="+out,
+	)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start parent: %v", err)
+	}
+	t.Cleanup(func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+	})
+
+	var pids []uint32
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		raw, err := os.ReadFile(out)
+		if err == nil {
+			var got []uint32
+			if err := json.Unmarshal(raw, &got); err != nil {
+				t.Fatalf("parse tree: %v", err)
+			}
+			if len(got) >= 2 {
+				pids = got
+				break
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if len(pids) < 2 {
+		t.Fatalf("expected parent + child pids, got %v", pids)
+	}
+
+	h, err := windows.OpenProcess(windows.PROCESS_TERMINATE|windows.SYNCHRONIZE, false, uint32(cmd.Process.Pid))
+	if err != nil {
+		t.Fatalf("OpenProcess: %v", err)
+	}
+	if err := windows.TerminateProcess(h, 1); err != nil {
+		windows.CloseHandle(h)
+		t.Fatalf("TerminateProcess: %v", err)
+	}
+	windows.CloseHandle(h)
+
+	for _, pid := range append(pids, uint32(cmd.Process.Pid)) {
+		if !processTerminated(pid) {
+			t.Fatalf("pid %d survived the hard kill (zero-residual violated)", pid)
+		}
+	}
+}
+

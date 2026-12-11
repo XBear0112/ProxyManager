@@ -30,7 +30,13 @@ const (
 	InjectEnvOnly   = "env_only"
 	InjectArgOnly   = "arg_only"
 	InjectEnvAndArg = "env_and_arg"
+	// InjectAuto 是智慧逐級探測：先測環境變數／系統代理，
+	// 必要時自動遞增測試啟動參數（最多 2 輪）。
+	InjectAuto = "auto"
 )
+
+// DefaultArgProxyFlag 是自動遞增第 2 輪時附加的啟動參數（單一事實來源）。
+const DefaultArgProxyFlag = "--proxy-server=" + ProxyURLPlaceholder
 
 // Proxy mechanisms reported alongside the verdict.
 const (

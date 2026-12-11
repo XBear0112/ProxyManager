@@ -437,6 +437,52 @@ func (s *Store) ListHistory(appID string) []ProbeHistoryEntry {
 	return out
 }
 
+// ClearHistory 清空探測歷史並回傳刪除筆數。
+// appID（去除前後空白後）為空時清空全部歷史；非空時僅移除 AppID 相符的紀錄。
+// 無任何可刪除項目時回傳 (0, nil) 且不重寫磁碟。
+//
+// 不變量：清空後 d.History 必為非 nil 空 slice（序列化為 [] 而非 null）；
+// 僅移除 AppID 相符的條目，其他軟體與自訂命令（AppID == ""）的紀錄與原排序皆保留；
+// 絕不動 Apps / Proxies / L3 與 AppProfile 的 LastVerdict / LastMechanism。
+func (s *Store) ClearHistory(appID string) (int, error) {
+	id := strings.TrimSpace(appID)
+
+	// 先在讀鎖下確認是否真的有可刪除項目：沒有就完全跳過寫盤，避免無謂覆寫磁碟。
+	s.mu.RLock()
+	matched := 0
+	for _, h := range s.data.History {
+		if id == "" || h.AppID == id {
+			matched++
+		}
+	}
+	s.mu.RUnlock()
+	if matched == 0 {
+		return 0, nil
+	}
+
+	removed := 0
+	if err := s.mutate(func(d *DataFile) error {
+		if id == "" {
+			removed = len(d.History)
+			d.History = []ProbeHistoryEntry{}
+			return nil
+		}
+		kept := make([]ProbeHistoryEntry, 0, len(d.History))
+		for _, h := range d.History {
+			if h.AppID == id {
+				removed++
+				continue
+			}
+			kept = append(kept, h)
+		}
+		d.History = kept
+		return nil
+	}); err != nil {
+		return 0, err
+	}
+	return removed, nil
+}
+
 // GetL3Settings 回傳 L3 設定的深拷貝。
 func (s *Store) GetL3Settings() L3Settings {
 	s.mu.RLock()

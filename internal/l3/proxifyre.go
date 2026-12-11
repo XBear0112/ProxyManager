@@ -50,6 +50,11 @@ type ProxiFyreOptions struct {
 	StartupCheckWait time.Duration
 	// WatchInterval：0 代表使用預設 250ms；< 0 代表停用背景監看。
 	WatchInterval time.Duration
+
+	// WatchdogStarter 為選填；nil 代表不啟動崩潰清理看門狗（既有測試零副作用）。
+	WatchdogStarter WatchdogStarter
+	// SelfPID 回傳看門狗要監看的父進程 PID；nil 代表使用 os.Getpid()。
+	SelfPID func() uint32
 }
 
 // ProxiFyreAdapter 以隔離子進程方式管理 ProxiFyre。
@@ -71,6 +76,8 @@ type ProxiFyreAdapter struct {
 	lastError string
 	gen       uint64
 	stopWatch chan struct{}
+	// watchdog 在冷啟動建立備份後啟動，直到還原完成才被取消。
+	watchdog WatchdogHandle
 }
 
 var _ Backend = (*ProxiFyreAdapter)(nil)
@@ -106,6 +113,9 @@ func NewProxiFyreAdapter(opts ProxiFyreOptions) *ProxiFyreAdapter {
 	}
 	if opts.WatchInterval == 0 {
 		opts.WatchInterval = defaultWatchInterval
+	}
+	if opts.SelfPID == nil {
+		opts.SelfPID = func() uint32 { return uint32(os.Getpid()) }
 	}
 	return &ProxiFyreAdapter{opts: opts}
 }
@@ -277,6 +287,22 @@ func (a *ProxiFyreAdapter) Apply(ctx context.Context, spec SessionSpec) (Status,
 	a.exePath = exePath
 	a.dir = cfgDir
 	a.mu.Unlock()
+	// 備份一建立就立刻啟動看門狗：此後任何時刻主進程異常終止都能兜底還原。
+	if a.opts.WatchdogStarter != nil {
+		wd, werr := a.opts.WatchdogStarter(a.opts.SelfPID(), cfgDir)
+		if werr != nil {
+			err := fmt.Errorf("l3: start watchdog: %w", werr)
+			// 剛建好的備份無人認領，必須回滾乾淨，否則會留下孤立狀態檔。
+			if rerr := RestoreBackup(cfgDir); rerr != nil {
+				err = fmt.Errorf("%w (backup restore failed: %v)", err, rerr)
+			}
+			a.setLastError(err)
+			return a.Status(), err
+		}
+		a.mu.Lock()
+		a.watchdog = wd
+		a.mu.Unlock()
+	}
 	if err := a.launch(cfgDir, exePath, payload, summaries); err != nil {
 		return a.Status(), err
 	}
@@ -291,12 +317,21 @@ func (a *ProxiFyreAdapter) launch(dir, exe string, payload []byte, summaries []A
 			err = fmt.Errorf("%w (backup restore failed: %v)", err, rerr)
 		}
 		a.mu.Lock()
+		wd := a.watchdog
+		a.watchdog = nil
 		a.running = false
 		a.handle = nil
 		a.rules = nil
 		a.startedAt = nil
 		a.lastError = err.Error()
 		a.mu.Unlock()
+		// 還原完成後才取消看門狗，且絕不持鎖等待子進程。
+		if wd != nil {
+			if werr := wd.CancelAndWait(defaultWatchdogCancelTimeout); werr != nil {
+				err = fmt.Errorf("%w (watchdog cancel failed: %v)", err, werr)
+				a.setLastError(err)
+			}
+		}
 		return err
 	}
 
@@ -308,6 +343,8 @@ func (a *ProxiFyreAdapter) launch(dir, exe string, payload []byte, summaries []A
 		Dir:           dir,
 		SkipEnvProxy:  true,
 		SkipArgExpand: true,
+		// ProxiFyre 是背景引擎：必須靜默啟動，避免彈出無法用 Ctrl+C 關閉的黑框。
+		HideWindow: true,
 	})
 	if err != nil {
 		return fail(fmt.Errorf("l3: start proxifyre: %w", err))
@@ -375,13 +412,15 @@ func (a *ProxiFyreAdapter) handleUnexpectedExit(gen uint64, h ProcessHandle, cau
 	// 如此一來任何觀察到停止的呼叫端，都必然看到已還原的 app-config.json，
 	// 且與 Stop / Apply 的 detach 互斥，不會有重複還原或髒檔殘留。
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	if a.gen != gen || !a.running || a.handle != h {
+		a.mu.Unlock()
 		return
 	}
 	dir := a.dir
 	_ = h.Close()
 	rerr := RestoreBackup(dir)
+	wd := a.watchdog
+	a.watchdog = nil
 	a.running = false
 	a.handle = nil
 	a.rules = nil
@@ -398,6 +437,13 @@ func (a *ProxiFyreAdapter) handleUnexpectedExit(gen uint64, h ProcessHandle, cau
 		msg = fmt.Sprintf("%s; config backup restore failed: %v", msg, rerr)
 	}
 	a.lastError = msg
+	a.mu.Unlock()
+
+	// 釋放 a.mu 之後才等待看門狗；仍在 watch() goroutine 內，
+	// 因此 a.wg.Wait() 會自動等看門狗收尾完畢。
+	if wd != nil {
+		_ = wd.CancelAndWait(defaultWatchdogCancelTimeout)
+	}
 }
 
 // Stop 冪等且執行緒安全：停止 watcher、關閉句柄、還原備份。
@@ -410,11 +456,22 @@ func (a *ProxiFyreAdapter) Stop(ctx context.Context) error {
 		_ = h.Close()
 	}
 	a.wg.Wait()
-	if !wasRunning || dir == "" {
-		// 沒有運行中的會話（含 watcher 已搶先完成還原）：冪等返回。
-		return nil
+	var err error
+	if wasRunning && dir != "" {
+		// 沒有運行中的會話（含 watcher 已搶先完成還原）時 RestoreBackup 為冪等 no-op。
+		err = RestoreBackup(dir)
 	}
-	return RestoreBackup(dir)
+	// 還原完成後才取消看門狗：若 Stop() 中途崩潰，看門狗仍能兜底還原。
+	a.mu.Lock()
+	wd := a.watchdog
+	a.watchdog = nil
+	a.mu.Unlock()
+	if wd != nil {
+		if werr := wd.CancelAndWait(defaultWatchdogCancelTimeout); werr != nil && err == nil {
+			err = werr
+		}
+	}
+	return err
 }
 
 // RecoverBackup 在未運行時還原殘留備份。

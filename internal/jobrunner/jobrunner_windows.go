@@ -27,6 +27,10 @@ const (
 	createSuspended          = 0x00000004
 	createUnicodeEnvironment = 0x00000400
 	createNewProcessGroup    = 0x00000200
+	// createNoWindow（CREATE_NO_WINDOW）讓背景引擎以靜默方式啟動，
+	// 不彈出主控台黑框（CREATE_NEW_PROCESS_GROUP 會讓 Ctrl+C 失效，
+	// 使用者只會看到一個按不掉的提示視窗）。
+	createNoWindow = 0x08000000
 
 	processQueryLimitedInformation = 0x1000
 	waitObject0                    = 0x00000000
@@ -66,6 +70,20 @@ type LaunchConfig struct {
 	// SkipArgExpand keeps {{PROXY_URL}} untouched in the arguments, so an
 	// env_only probe really offers the proxy through the environment only.
 	SkipArgExpand bool
+	// HideWindow adds CREATE_NO_WINDOW so background engines (e.g. ProxiFyre)
+	// start silently without a console window. Default false keeps normal L1 /
+	// CLI launches unchanged.
+	HideWindow bool
+}
+
+// creationFlags 回傳 CreateProcess 的旗標組合；hideWindow 為 true 時加上
+// CREATE_NO_WINDOW，避免為背景引擎彈出主控台黑框。
+func creationFlags(hideWindow bool) uint32 {
+	flags := uint32(createSuspended | createUnicodeEnvironment | createNewProcessGroup)
+	if hideWindow {
+		flags |= createNoWindow
+	}
+	return flags
 }
 
 // Runner owns a Windows Job Object plus the root process handle.
@@ -244,7 +262,7 @@ func Start(cfg LaunchConfig) (*Runner, error) {
 	si.Cb = uint32(unsafe.Sizeof(si))
 	var pi windows.ProcessInformation
 
-	flags := uint32(createSuspended | createUnicodeEnvironment | createNewProcessGroup)
+	flags := creationFlags(cfg.HideWindow)
 	err = windows.CreateProcess(nil, cmdLine, nil, nil, false, flags, &block[0], cwd, &si, &pi)
 	runtime.KeepAlive(block)
 	if err != nil {

@@ -65,6 +65,9 @@ type Service struct {
 	probeDone    chan struct{}
 	probeRunning bool
 
+	// crashRecovery 由 l3Mu 保護的啟動恢復流程寫入，僅在 mu 下讀取快照。
+	crashRecovery CrashRecoveryReport
+
 	// installMu 保護 installBusy，防止併發雙擊安裝／卸載。
 	installMu   sync.Mutex
 	installBusy bool
@@ -109,8 +112,9 @@ func NewService(store *profile.Store, opts Options) (*Service, error) {
 	}
 	if opts.L3Backend == nil {
 		opts.L3Backend = l3.NewProxiFyreAdapter(l3.ProxiFyreOptions{
-			ExePathProvider: func() string { return store.GetL3Settings().ProxiFyrePath },
-			Clock:           opts.Clock,
+			ExePathProvider:  func() string { return store.GetL3Settings().ProxiFyrePath },
+			Clock:            opts.Clock,
+			WatchdogStarter:  opts.L3WatchdogStarter,
 		})
 	}
 	return &Service{
@@ -121,15 +125,87 @@ func NewService(store *profile.Store, opts Options) (*Service, error) {
 	}, nil
 }
 
-// Startup 保存 Wails runtime context，供選檔等需要 context 的接縫使用。
+// Startup 保存 Wails runtime context，並執行啟動時的 L3 殘留備份自動恢復檢查。
 func (s *Service) Startup(ctx context.Context) {
+	if ctx != nil {
+		s.mu.Lock()
+		s.ctx = ctx
+		s.mu.Unlock()
+	}
+	// 鎖順序：l3Mu → mu。
+	s.l3Mu.Lock()
+	defer s.l3Mu.Unlock()
+	s.runStartupCrashRecovery(ctx)
+}
+
+// runStartupCrashRecovery 在啟動時檢查並（安全時）自動還原 L3 殘留備份。
+// 需在持有 l3Mu 的情況下呼叫。
+func (s *Service) runStartupCrashRecovery(ctx context.Context) {
 	if ctx == nil {
+		ctx = context.Background()
+	}
+	now := s.opts.Clock().UTC()
+	rep := CrashRecoveryReport{Checked: true, CheckedAt: &now}
+	if s.opts.L3Backend == nil {
+		rep.Detail = "未設定 L3 後端，略過崩潰恢復檢查。"
+		s.setCrashRecovery(rep)
 		return
 	}
+
+	pf := s.opts.L3Backend.Preflight(ctx)
+	rep.ConfigPath = pf.ConfigPath
+	if !pf.HasOrphanBackup {
+		rep.Detail = "未偵測到未還原的 L3 設定備份。"
+		s.setCrashRecovery(rep)
+		return
+	}
+
+	rep.Detected = true
+	if pf.ServiceConflict {
+		// ProxiFyreService 執行中時還原會覆寫服務正在使用的設定，必須交由使用者處理。
+		rep.ServiceConflict = true
+		rep.Detail = "偵測到未還原的 L3 設定備份，但 ProxiFyreService 正在執行中；為避免覆寫服務使用中的設定，已略過自動還原，請先停止 ProxiFyreService 再手動還原。"
+		s.setCrashRecovery(rep)
+		return
+	}
+
+	if err := s.opts.L3Backend.RecoverBackup(); err != nil {
+		rep.Error = err.Error()
+		if pf.IsAdmin {
+			// 已是管理員卻仍失敗，提權無濟於事，必須引導使用者檢視真正原因。
+			rep.Detail = "偵測到未還原的 L3 設定備份，自動還原失敗；請檢視錯誤原因後手動還原。"
+		} else {
+			rep.NeedsAdmin = true
+			rep.Detail = "偵測到未還原的 L3 設定備份，自動還原失敗；請以系統管理員身分重新啟動後再手動還原。"
+		}
+	} else {
+		rep.AutoRecovered = true
+		rep.Resolved = true
+		rep.Detail = "偵測到未還原的 L3 設定備份，已於啟動時自動還原。"
+	}
+	s.setCrashRecovery(rep)
+}
+
+func (s *Service) setCrashRecovery(rep CrashRecoveryReport) {
 	s.mu.Lock()
-	s.ctx = ctx
+	s.crashRecovery = rep
 	s.mu.Unlock()
 }
+
+// GetCrashRecovery 回傳啟動崩潰恢復報告的深拷貝快照。
+func (s *Service) GetCrashRecovery() CrashRecoveryReport {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := s.crashRecovery
+	if out.CheckedAt != nil {
+		t := *out.CheckedAt
+		out.CheckedAt = &t
+	}
+	return out
+}
+
+// ListAppPresets 回傳常用軟體預設範本（每次呼叫皆為全新深拷貝）。
+func (s *Service) ListAppPresets() []profile.AppPreset { return profile.DefaultAppPresets() }
 
 func (s *Service) runtimeCtx() context.Context {
 	s.mu.Lock()
@@ -385,7 +461,8 @@ func cloneSession(in RunningSession) RunningSession {
 //     Windows 系統代理（仍受 Job Object 進程樹追蹤與一鍵停止管控）；
 //   - L3：強制上游 SOCKS5 TCP + UDP Associate 即時自檢（節點不支援 UDP 即攔截），
 //     先套用 L3 規則（確保封包轉發早於目標程式第一個封包），再原生啟動目標程式；
-//     目標行程自行退出時只釋放句柄，L3 規則持續生效直到使用者明確停止。
+//     目標行程樹全部退出後自動撤銷該會話的 L3 規則（無其他 L3 會話時停止後端並還原
+//     app-config.json；仍有其他會話時熱更新只保留其餘規則）。
 func (s *Service) LaunchApp(appID string) (RunningSession, error) {
 	a, ok := s.store.GetApp(strings.TrimSpace(appID))
 	if !ok {
@@ -710,7 +787,22 @@ func (s *Service) RecoverL3Backup() error {
 	if s.hasRunningL3() {
 		return l3.ErrBackupInUse
 	}
-	return s.opts.L3Backend.RecoverBackup()
+	if err := s.opts.L3Backend.RecoverBackup(); err != nil {
+		return err
+	}
+	// 手動還原成功後同步清除全域橫幅狀態。
+	// AutoRecovered 必須維持 false：它只代表「啟動時自動還原」，
+	// 設為 true 會讓前端顯示錯誤的「已於啟動時自動還原」綠色橫幅。
+	s.mu.Lock()
+	if s.crashRecovery.Detected && !s.crashRecovery.Resolved {
+		s.crashRecovery.Resolved = true
+		s.crashRecovery.NeedsAdmin = false
+		s.crashRecovery.ServiceConflict = false
+		s.crashRecovery.Error = ""
+		s.crashRecovery.Detail = "已手動還原 L3 設定備份。"
+	}
+	s.mu.Unlock()
+	return nil
 }
 
 // ---------------------------------------------------------------- L3 會話
@@ -911,24 +1003,63 @@ func (s *Service) launchL3(a profile.AppProfile, spawnApp bool) (RunningSession,
 	return out, nil
 }
 
-// watchL3 監看目標行程；目標自行退出時只釋放句柄，絕不撤銷 L3 規則
-// （對應 PLAN.md §5：遊戲啟動器退出後規則必須持續生效）。
+// pidLister 是選用的內部接縫：可列出同一個 Job Object 內仍在運行的所有 PID。
+// *jobrunner.Runner 天然滿足此介面，無需修改公開的 ProcessHandle。
+type pidLister interface {
+	ListPIDs() ([]uint32, error)
+}
+
+// watchL3 監看「L3 啟動」會話的目標行程樹；整棵行程樹全部退出後，
+// 自動撤銷此會話的 L3 規則（若已無其他 L3 會話則停止後端並還原 app-config.json；
+// 若仍有其他 L3 會話則熱更新只保留其餘規則）。
+//
+// 「僅規則」（StartL3Rule / RuleOnly）不會啟動本 goroutine，規則常駐直到使用者手動停止。
 func (s *Service) watchL3(sess *session) {
 	defer s.wg.Done()
-	ticker := time.NewTicker(sessionWaitInterval)
-	defer ticker.Stop()
+
+	// 1. 等根行程退出（全程監聽 stopCh，收到停止訊號立即返回）。
+	var waitErr error
+waitRoot:
 	for {
 		select {
 		case <-sess.stopCh:
 			return
-		case <-ticker.C:
+		case <-time.After(sessionWaitInterval):
 		}
 		exited, err := sess.handle.WaitExit(sessionWaitInterval)
 		if err != nil || exited {
-			sess.closeHandle()
-			return
+			waitErr = err
+			break waitRoot
 		}
 	}
+
+	// 2. 根行程退出後，若句柄可列出 Job 內 PID，必須等整棵行程樹結束，
+	//    否則啟動器自行退出但遊戲仍在同一個 Job Object 內運行時，
+	//    規則會被過早撤銷。
+	if waitErr == nil {
+		if lister, ok := sess.handle.(pidLister); ok {
+		waitTree:
+			for {
+				select {
+				case <-sess.stopCh:
+					return
+				case <-time.After(sessionWaitInterval):
+				}
+				pids, err := lister.ListPIDs()
+				if err != nil || len(pids) == 0 {
+					break waitTree
+				}
+			}
+		}
+	}
+
+	// 3. 行程樹全部退出：自動撤銷此會話的 L3 規則。
+	//    stopL3Session 對「已結束會話」冪等返回，因此與 StopSession / Shutdown
+	//    併發時零重複停止、零死鎖（鎖順序固定為 l3Mu → mu）。
+	s.l3Mu.Lock()
+	s.reconcileL3()
+	_ = s.stopL3Session(sess)
+	s.l3Mu.Unlock()
 }
 
 // syncL3PID 在後端熱更新成功後，同步所有存活 L3 會話記錄的後端 PID，
@@ -1151,7 +1282,80 @@ func (s *Service) recordProbeResult(appID string, cfg probe.RunConfig, report *p
 		return
 	}
 	a.LastVerdict = report.Verdict
+	a.LastMechanism = report.ProxyMechanism
 	_ = s.store.UpsertApp(a)
+}
+
+// ApplyProbeRecommendation 將探測產出的推薦配置一鍵套用至已儲存的軟體：
+// 更新 Mode、冪等補齊 RecommendedArgs（已有 {{PROXY_URL}} 時絕不重複添加），
+// 並在 L3 模式且目前目錄白名單為空時自動帶入 ExePath 所在目錄。
+func (s *Service) ApplyProbeRecommendation(appID string, rec probe.Recommendation) (profile.AppProfile, error) {
+	id := strings.TrimSpace(appID)
+	if id == "" {
+		return profile.AppProfile{}, errors.New("app: app id is required")
+	}
+	switch rec.Mode {
+	case profile.ModeL1, profile.ModeSystem, profile.ModeL3:
+	default:
+		return profile.AppProfile{}, fmt.Errorf("app: unsupported recommendation mode %q", rec.Mode)
+	}
+
+	a, ok := s.store.GetApp(id)
+	if !ok {
+		return profile.AppProfile{}, fmt.Errorf("app: app %q not found", id)
+	}
+	a.Mode = rec.Mode
+
+	hasPlaceholder := false
+	for _, arg := range a.Args {
+		if strings.Contains(arg, probe.ProxyURLPlaceholder) {
+			hasPlaceholder = true
+			break
+		}
+	}
+	for _, want := range rec.RecommendedArgs {
+		w := strings.TrimSpace(want)
+		if w == "" {
+			continue
+		}
+		if strings.Contains(w, probe.ProxyURLPlaceholder) {
+			// 冪等：已存在任何帶佔位符的參數就絕不重複添加。
+			if hasPlaceholder {
+				continue
+			}
+			a.Args = append(a.Args, w)
+			hasPlaceholder = true
+			continue
+		}
+		exists := false
+		for _, arg := range a.Args {
+			if arg == w {
+				exists = true
+				break
+			}
+		}
+		if !exists {
+			a.Args = append(a.Args, w)
+		}
+	}
+
+	if rec.Mode == profile.ModeL3 && rec.SuggestL3DirWhitelist && len(a.L3DirWhitelist) == 0 {
+		if filepath.IsAbs(a.ExePath) {
+			if dir := filepath.Dir(a.ExePath); dir != "" && dir != "." {
+				a.L3DirWhitelist = []string{dir}
+			}
+		}
+	}
+
+	a.UpdatedAt = s.opts.Clock().UTC()
+	if err := s.store.UpsertApp(a); err != nil {
+		return profile.AppProfile{}, err
+	}
+	saved, ok := s.store.GetApp(id)
+	if !ok {
+		return profile.AppProfile{}, fmt.Errorf("app: app %q not found after save", id)
+	}
+	return saved, nil
 }
 
 // CancelBypassProbe 取消進行中的探測；回傳是否確實取消了進行中的探測。
@@ -1169,6 +1373,12 @@ func (s *Service) CancelBypassProbe() bool {
 // ListHistory 回傳探測歷史；appID 非空時僅回傳該軟體的紀錄。
 func (s *Service) ListHistory(appID string) []profile.ProbeHistoryEntry {
 	return s.store.ListHistory(strings.TrimSpace(appID))
+}
+
+// ClearHistory 清空探測歷史並回傳刪除筆數；appID 為空清空全部，非空僅清空該軟體。
+// 僅委派持久化層，絕不動 Apps、Proxies、L3 與 AppProfile.LastVerdict / LastMechanism。
+func (s *Service) ClearHistory(appID string) (int, error) {
+	return s.store.ClearHistory(strings.TrimSpace(appID))
 }
 
 // ---------------------------------------------------------------- L3 一鍵安裝／卸載與提權重啟

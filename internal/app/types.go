@@ -17,7 +17,7 @@ import (
 )
 
 // Version 是本應用的版本字串。
-const Version = "1.0.0-m3"
+const Version = "1.0.0"
 
 // ProcessHandle 是服務層對「一個受 Job Object 管控的行程」的最小相依。
 // *jobrunner.Runner 天然滿足此介面，無需修改 jobrunner。
@@ -43,6 +43,9 @@ type Options struct {
 	SystemProxyReader func() probe.SystemProxyStatus
 	// L3Backend 為選填；未注入時 NewService 會建立預設的 *l3.ProxiFyreAdapter。
 	L3Backend l3.Backend
+	// L3WatchdogStarter 為選填；僅在 L3Backend 未注入時傳遞給預設 ProxiFyreAdapter，
+	// 用於啟動「主進程異常終止時自動還原設定」的崩潰清理看門狗。
+	L3WatchdogStarter l3.WatchdogStarter
 	// Quitter 為選填；供 RequestQuit 觸發真正的退出流程（關托盤、關視窗、終止會話）。
 	Quitter func(ctx context.Context)
 	// L3Installer 為選填；零值時建立預設的 *l3.ProxiFyreInstaller。
@@ -53,6 +56,22 @@ type Options struct {
 	RelaunchElevated func(args []string) error
 	// InitialView 由 main.go 傳入 --view 值（例如 "l3"）。
 	InitialView string
+}
+
+// CrashRecoveryReport 是啟動時 L3 殘留備份的自動恢復結果。
+type CrashRecoveryReport struct {
+	Checked         bool       `json:"checked"`
+	Detected        bool       `json:"detected"`
+	AutoRecovered   bool       `json:"auto_recovered"`
+	// Resolved 代表問題是否已解決；與 AutoRecovered 分開，
+	// 讓前端能區分「啟動時自動還原」與「事後手動還原」。
+	Resolved        bool       `json:"resolved"`
+	NeedsAdmin      bool       `json:"needs_admin"`
+	ServiceConflict bool       `json:"service_conflict"`
+	ConfigPath      string     `json:"config_path,omitempty"`
+	Detail          string     `json:"detail,omitempty"`
+	Error           string     `json:"error,omitempty"`
+	CheckedAt       *time.Time `json:"checked_at,omitempty"`
 }
 
 // AppInfo 是應用資訊 DTO。

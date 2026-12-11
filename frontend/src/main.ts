@@ -20,6 +20,10 @@ const state = {
   l3Preflight: null as l3.PreflightReport | null,
   l3Status: null as l3.Status | null,
   l3Install: null as l3.InstallState | null,
+  // 常用預設範本（新增軟體彈窗的一鍵套用來源）與啟動崩潰恢復報告。
+  presets: [] as profile.AppPreset[],
+  crashRecovery: null as app.CrashRecoveryReport | null,
+  crashNoticeDismissed: false,
   // l3OpBusy 是前端操作鎖；實際禁用條件與後端回報的 l3Install.busy 取聯集，避免重複連點。
   l3OpBusy: false,
   // L3 form mirrors l3Settings but is never overwritten while dirty, so a
@@ -27,7 +31,10 @@ const state = {
   l3Form: { path: "", bypassLan: true, logLevel: "Error", dirty: false },
   // The probe form lives in state so re-rendering (view switch, probe start,
   // background poll) never resets what the user already typed.
-  probeForm: { appId: "", cmd: "", dur: "3", poll: "50", loopback: false, injectionMode: "env_only", extraArgs: "" },
+  probeForm: { appId: "", cmd: "", dur: "3", poll: "50", loopback: false, injectionMode: "auto", extraArgs: "" },
+  // lastProbedAppId 記錄最近一次成功探測所對應的已儲存軟體（自訂命令探測為空字串），
+  // 供探測結果頁的「當前設定檢查」與一鍵套用使用。
+  lastProbedAppId: "",
 };
 
 const root = document.getElementById("app") as HTMLElement;
@@ -97,7 +104,7 @@ function syncL3Form(): void {
 }
 
 async function refreshAll(): Promise<void> {
-  const [info, apps, proxies, sessions, sysProxy, l3Settings, l3Preflight, l3Status, l3Install] = await Promise.all([
+  const [info, apps, proxies, sessions, sysProxy, l3Settings, l3Preflight, l3Status, l3Install, presets, crashRecovery] = await Promise.all([
     Service.GetAppInfo(),
     Service.ListApps(),
     Service.ListProxies(),
@@ -107,8 +114,12 @@ async function refreshAll(): Promise<void> {
     Service.GetL3Preflight(),
     Service.GetL3Status(),
     Service.GetL3InstallState(),
+    Service.ListAppPresets(),
+    Service.GetCrashRecovery(),
   ]);
   state.info = info;
+  state.presets = presets ?? [];
+  state.crashRecovery = crashRecovery ?? null;
   state.apps = apps;
   state.proxies = proxies;
   state.sessions = sessions;
@@ -280,9 +291,50 @@ function openAppModal(existing: profile.AppProfile | null): void {
   const extraEnv = textarea(envToText(existing?.extra_env), "KEY=VALUE，每行一組");
   const l3Dirs = textarea((existing?.l3_dir_whitelist ?? []).join("\n"), "例如：C:\\Games\\MyGame（每行一個目錄）");
 
+  // 常用預設範本：僅「新增軟體」顯示；套用時絕不覆寫使用者已輸入的名稱與已挑選的執行檔路徑。
+  const presetSection = el("div", { class: "preset-section" });
+  if (!isEdit && state.presets.length > 0) {
+    const presetDesc = el(
+      "div",
+      { class: "preset-desc" },
+      "點選任一範本即可一鍵帶入運行模式、啟動參數與環境變數；已輸入的軟體名稱與已挑選的可執行檔不會被覆寫。",
+    );
+    const grid = el("div", { class: "preset-grid" });
+    const buttons: Array<[HTMLButtonElement, profile.AppPreset]> = [];
+    for (const p of state.presets) {
+      const modeCls = p.mode === "L3" ? "l3" : p.mode === "SYSTEM" ? "sys" : "l1";
+      const modeLabel = p.mode === "L3" ? "L3" : p.mode === "SYSTEM" ? "原生" : "L1";
+      const btn = el(
+        "button",
+        { class: "preset-btn" },
+        el("span", { class: "preset-name" }, p.name),
+        el("span", { class: "tag " + modeCls }, modeLabel),
+      );
+      buttons.push([btn, p]);
+      grid.append(btn);
+    }
+    for (const [btn, p] of buttons) {
+      btn.addEventListener("click", () => {
+        for (const [other] of buttons) other.classList.remove("active");
+        btn.classList.add("active");
+        presetDesc.textContent = p.description || "";
+        modeSel.value = p.mode;
+        args.value = (p.args ?? []).join("\n");
+        noProxy.value = p.no_proxy ?? "";
+        extraEnv.value = envToText(p.extra_env);
+        exe.placeholder = p.exe_placeholder || "C:\\Program Files\\app\\app.exe";
+        if (p.l3_dir_hint) l3Dirs.placeholder = "例如：" + p.l3_dir_hint + "（每行一個目錄）";
+        // 僅在名稱為空時填入預設名稱，絕不覆寫使用者已輸入的軟體名稱。
+        if (name.value.trim() === "") name.value = p.default_name ?? "";
+      });
+    }
+    presetSection.append(el("div", { class: "preset-title" }, "常用預設範本（一鍵套用）"), grid, presetDesc);
+  }
+
   const body = el(
     "div",
     { class: "modal-body-inner" },
+    ...(isEdit || state.presets.length === 0 ? [] : [presetSection]),
     field("名稱", name),
     field("可執行檔路徑", el("div", { class: "inline" }, exe, browse)),
     field("啟動參數", args, "每行一個參數；支援 {{PROXY_URL}} 佔位符，啟動時會替換成實際代理 URL"),
@@ -298,7 +350,7 @@ function openAppModal(existing: profile.AppProfile | null): void {
       "L1 強制透過所選代理節點獨立運作；原生啟動無需在 ProxyManager 綁定節點，將直接跟隨 Windows 系統代理（系統代理開啟就走系統代理，關閉就直連）；L3 透過 ProxiFyre 封包轉發 TCP+UDP，需管理員權限與支援 UDP Associate 的 SOCKS5 節點。",
     ),
     field("L3 目錄白名單", l3Dirs, "僅 L3 模式生效；進程名＋目錄白名單雙匹配，可涵蓋遊戲啟動器拉起的同目錄子程式。"),
-    field("NO_PROXY", noProxy),
+    field("NO_PROXY", noProxy, "僅 L1 模式生效：設定不經代理、直接連線的位址或網域（逗號分隔，例：localhost,127.0.0.1,::1,.local）；留空則不額外覆寫。L3 模式改由「L3 引擎」頁的 Bypass LAN 控制。"),
     field("額外環境變數", extraEnv, "KEY=VALUE，每行一組"),
   );
 
@@ -320,6 +372,7 @@ function openAppModal(existing: profile.AppProfile | null): void {
       extra_env: parseEnv(extraEnv.value),
       l3_dir_whitelist: l3Dirs.value.split("\n").map((s) => s.trim()).filter((s) => s.length > 0),
       last_verdict: existing?.last_verdict ?? "",
+      last_mechanism: existing?.last_mechanism ?? "",
     });
     try {
       await Service.SaveApp(payload);
@@ -352,6 +405,7 @@ async function updateAppInline(
     extra_env: a.extra_env ?? {},
     l3_dir_whitelist: a.l3_dir_whitelist ?? [],
     last_verdict: a.last_verdict ?? "",
+    last_mechanism: a.last_mechanism ?? "",
     ...patch,
   });
   try {
@@ -386,9 +440,18 @@ function renderApps(host: HTMLElement): void {
     const proxy = state.proxies.find((p) => p.id === a.proxy_id);
     const isSystem = a.mode === "SYSTEM";
     const isL3 = a.mode === "L3";
-    const launch = el("button", { class: "btn primary" }, isSystem ? "原生啟動" : isL3 ? "L3 啟動" : "L1 啟動");
+    const launch = el(
+      "button",
+      {
+        class: "btn primary",
+        title: isL3
+          ? "套用 L3 規則並由本工具啟動軟體；目標行程樹全部關閉後會自動停用該 L3 規則並還原設定（ProxiFyre 背景靜默運行，不彈出黑框）"
+          : "",
+      },
+      isSystem ? "原生啟動" : isL3 ? "L3 啟動" : "L1 啟動",
+    );
     const ruleBtn = isL3
-      ? el("button", { class: "btn", title: "只套用 L3 轉發規則、不由本工具啟動軟體；適合已啟動或由外部啟動器拉起的遊戲／軟體" }, "僅規則")
+      ? el("button", { class: "btn", title: "只套用 L3 轉發規則、不由本工具啟動軟體；規則常駐生效直到你手動停止，適合已啟動或由外部啟動器拉起的遊戲／軟體（ProxiFyre 背景靜默運行，不彈出黑框）" }, "僅規則")
       : null;
     const probeBtn = el("button", { class: "btn", title: "探測繞過" }, "探測");
     const edit = el("button", { class: "btn" }, "編輯");
@@ -424,10 +487,11 @@ function renderApps(host: HTMLElement): void {
     }
     probeBtn.addEventListener("click", async () => {
       // One click: prefill a clean probe form for this app and start probing.
-      const appHasPlaceholder = (a.args ?? []).some((x) => x.includes("{{PROXY_URL}}"));
       state.probeForm.appId = a.id;
       state.probeForm.extraArgs = "";
-      state.probeForm.injectionMode = appHasPlaceholder ? "env_and_arg" : "env_only";
+      // 一鍵探測一律走自動逐級探測：先測環境變數／系統代理，必要時自動遞增 --proxy-server，
+      // 避免「只讀啟動參數的軟體」被單輪 env_only 誤判為直連。
+      state.probeForm.injectionMode = "auto";
       state.view = "probe";
       await refreshHistory();
       render();
@@ -494,13 +558,50 @@ function renderApps(host: HTMLElement): void {
     // 上次判決欄：顯示判決，並在與建議模式不一致時提供一鍵套用。
     const verdictCell = el("div", { class: "verdict-cell" }, a.last_verdict ? verdictTag(a.last_verdict) : el("span", { class: "tag muted" }, "未探測"));
     const rec = recommendedMode(a.last_verdict ?? "");
-    if (rec !== null && rec.mode !== a.mode) {
-      const applyText = rec.mode === "SYSTEM" ? "套用：原生" : rec.mode === "L1" ? "套用：L1" : "套用：L3";
+    // 讀啟動參數的軟體（arg / env_or_arg）即使模式已是 L1，仍可能缺少 {{PROXY_URL}} 參數，
+    // 這種情況同樣提供一鍵套用，讓軟體清單與探測結果頁的套用行為完全一致。
+    const appArgs = a.args ?? [];
+    const needsArg =
+      rec !== null &&
+      rec.mode === "L1" &&
+      (a.last_mechanism === "arg" || a.last_mechanism === "env_or_arg") &&
+      !appArgs.some((x) => x.includes("{{PROXY_URL}}"));
+    if (rec !== null && (rec.mode !== a.mode || needsArg)) {
+      const modeDiffers = rec.mode !== a.mode;
+      const applyText =
+        rec.mode === "SYSTEM"
+          ? "套用：原生"
+          : rec.mode === "L1"
+            ? needsArg
+              ? modeDiffers
+                ? "套用：L1+參數"
+                : "套用：補參數"
+              : "套用：L1"
+            : "套用：L3";
       const applyBtn = el("button", { class: "btn tiny suggest", title: rec.label }, applyText);
-      applyBtn.addEventListener("click", () => {
+      applyBtn.addEventListener("click", async () => {
         applyBtn.disabled = true;
-        const msg = rec.mode === "SYSTEM" ? "已依探測建議將「" + a.name + "」設為原生啟動" : "已依探測建議將「" + a.name + "」設為 " + rec.mode;
-        void updateAppInline(a, { mode: rec.mode }, msg);
+        try {
+          const payload = new probe.Recommendation({
+            mode: rec.mode,
+            recommended_args: needsArg ? ["--proxy-server={{PROXY_URL}}"] : [],
+            suggest_l3_dir_whitelist: rec.mode === "L3",
+          });
+          await Service.ApplyProbeRecommendation(a.id, payload);
+          const msg =
+            rec.mode === "SYSTEM"
+              ? "已依探測建議將「" + a.name + "」設為原生啟動"
+              : needsArg
+                ? "已依探測建議將「" + a.name + "」設為 " + rec.mode + " 並補上代理啟動參數"
+                : "已依探測建議將「" + a.name + "」設為 " + rec.mode;
+          toast(msg, "ok");
+          await refreshAll();
+          render();
+        } catch (e) {
+          toast("套用失敗：" + errText(e), "err");
+          applyBtn.disabled = false;
+          render();
+        }
       });
       verdictCell.append(applyBtn);
     }
@@ -746,6 +847,8 @@ async function runProbe(): Promise<void> {
   render();
   try {
     state.report = await Service.RunBypassProbe(req);
+    // 只有成功取得報告才記錄對應軟體，失敗時保留上一筆供既有結果頁繼續顯示。
+    state.lastProbedAppId = pf.appId;
     toast("探測完成：" + state.report.verdict, verdictToastKind(state.report.verdict));
   } catch (e) {
     toast("探測失敗：" + errText(e), "err");
@@ -755,6 +858,207 @@ async function runProbe(): Promise<void> {
     await refreshHistory();
     render();
   }
+}
+
+// recModeLabel 把推薦模式代碼轉成人類可讀的結論。
+function recModeLabel(mode: string): string {
+  switch (mode) {
+    case "L1":
+      return "L1（免管理員）";
+    case "SYSTEM":
+      return "原生啟動（SYSTEM，跟隨 Windows 系統代理）";
+    case "L3":
+      return "L3（ProxiFyre 封包轉發 TCP+UDP，需管理員）";
+    default:
+      return "暫無法判定";
+  }
+}
+
+// kvPair 產出一組 .kv 的 k/v 節點（.kv 為扁平兩欄結構，必須成對 append）。
+function kvPair(k: string, ...v: Array<HTMLElement | string>): HTMLElement[] {
+  return [el("div", { class: "k" }, k), el("div", { class: "v" }, ...v)];
+}
+
+function recCheckRow(ok: boolean, text: string): HTMLElement {
+  return el("li", { class: "rec-check " + (ok ? "ok" : "warn") }, (ok ? "✔ " : "⚠ ") + text);
+}
+
+// renderRecommendationCard 呈現「最佳推薦配置 & 當前設定檢查」；
+// 報告沒有 recommendation 時回傳 null，由呼叫端決定是否渲染。
+function renderRecommendationCard(r: probe.Report): HTMLElement | null {
+  const rec = r.recommendation;
+  if (!rec) return null;
+
+  const recMode = rec.mode ?? "";
+  const envVars = rec.auto_injected_env ?? [];
+  const recArgs = rec.recommended_args ?? [];
+  const proto = rec.required_proxy_protocol ?? "";
+
+  const rows: HTMLElement[] = [];
+  rows.push(...kvPair("配置結論", rec.summary ?? ""));
+  rows.push(...kvPair("推薦模式", recModeLabel(recMode)));
+  if (envVars.length > 0) {
+    rows.push(
+      ...kvPair(
+        "環境變數",
+        el("span", { class: "tag ok" }, "L1 啟動時自動注入（免手填）"),
+        el("span", { class: "mono" }, envVars.join(" / ")),
+      ),
+    );
+  } else {
+    rows.push(...kvPair("環境變數", "無需注入環境變數"));
+  }
+  if (recArgs.length > 0) {
+    rows.push(...kvPair("啟動參數", el("span", { class: "mono" }, recArgs.join(" "))));
+  } else {
+    rows.push(...kvPair("啟動參數", "無需額外代理參數"));
+  }
+  rows.push(
+    ...kvPair(
+      "代理節點需求",
+      proto === "socks5"
+        ? "SOCKS5 節點（須支援 UDP Associate）"
+        : proto === "any"
+          ? "任意代理節點（HTTP 或 SOCKS5）"
+          : "無需綁定節點",
+    ),
+  );
+  if (rec.suggest_l3_dir_whitelist) {
+    rows.push(
+      ...kvPair("L3 目錄白名單", "建議將程式目錄加入白名單以涵蓋子進程（一鍵套用時若目前為空會自動帶入執行檔目錄）"),
+    );
+  }
+
+  const body = el("div", { class: "card-body" }, el("div", { class: "kv" }, ...rows));
+
+  const notes = rec.notes ?? [];
+  if (notes.length > 0) {
+    body.append(el("ul", { class: "rec-notes" }, ...notes.map((n) => el("li", null, n))));
+  }
+
+  const probedApp = state.lastProbedAppId ? (state.apps.find((a) => a.id === state.lastProbedAppId) ?? null) : null;
+  if (probedApp) {
+    const checks: HTMLElement[] = [];
+    // recMode 為空（例：NO_NETWORK 暫無法判定）時不建立模式核對列，
+    // 否則會出現「建議改為 暫無法判定」這種沒有意義的警告。
+    if (recMode !== "") {
+      const modeOk = probedApp.mode === recMode;
+      checks.push(
+        recCheckRow(
+          modeOk,
+          modeOk
+            ? "運行模式已是 " + recModeLabel(recMode)
+            : "運行模式目前為 " + (probedApp.mode || "未設定") + "，建議改為 " + recModeLabel(recMode),
+        ),
+      );
+    }
+
+    if (recArgs.some((x) => x.includes("{{PROXY_URL}}"))) {
+      const hasArg = (probedApp.args ?? []).some((x) => x.includes("{{PROXY_URL}}"));
+      checks.push(
+        recCheckRow(
+          hasArg,
+          hasArg ? "啟動參數已含 {{PROXY_URL}} 佔位符" : "缺少 --proxy-server={{PROXY_URL}}，點下方一鍵套用會自動補上",
+        ),
+      );
+    }
+
+    const bound = state.proxies.find((p) => p.id === probedApp.proxy_id) ?? null;
+    if (proto === "any") {
+      checks.push(
+        recCheckRow(
+          bound !== null,
+          bound !== null ? "已綁定代理節點：" + bound.name : "尚未綁定代理節點，請編輯軟體或在軟體清單下拉綁定",
+        ),
+      );
+    } else if (proto === "socks5") {
+      if (!bound || bound.protocol !== "socks5") {
+        checks.push(
+          recCheckRow(
+            false,
+            bound
+              ? "已綁定節點「" + bound.name + "」但協定為 " + bound.protocol + "，L3 需要 SOCKS5 節點"
+              : "尚未綁定代理節點，L3 需要支援 UDP Associate 的 SOCKS5 節點",
+          ),
+        );
+      } else if (bound.udp_supported === false) {
+        checks.push(recCheckRow(false, "此節點上次自檢不支援 UDP Associate"));
+      } else {
+        checks.push(recCheckRow(true, "已綁定 SOCKS5 節點：" + bound.name));
+      }
+    }
+
+    if (rec.suggest_l3_dir_whitelist && (probedApp.l3_dir_whitelist ?? []).length === 0) {
+      checks.push(recCheckRow(false, "尚未填寫目錄白名單，一鍵套用將自動帶入執行檔目錄"));
+    }
+
+    // 無任何可核對項目時（暫無法判定）不渲染檢查標題與清單，避免出現空白區塊；
+    // 下方的「編輯此軟體設定」按鈕仍保留，讓使用者可自行調整。
+    if (checks.length > 0) {
+      body.append(el("div", { class: "rec-checks-title" }, "當前軟體設定檢查：「" + probedApp.name + "」"));
+      body.append(el("ul", { class: "rec-checks" }, ...checks));
+    }
+
+    const actions = el("div", { class: "rec-actions" });
+    if (recMode === "L1" || recMode === "SYSTEM" || recMode === "L3") {
+      const applyBtn = el("button", { class: "btn primary" }, "一鍵套用推薦配置到「" + probedApp.name + "」");
+      applyBtn.addEventListener("click", async () => {
+        applyBtn.disabled = true;
+        try {
+          const saved = await Service.ApplyProbeRecommendation(probedApp.id, rec);
+          await refreshAll();
+          const parts: string[] = ["已套用推薦配置到「" + probedApp.name + "」（模式 " + saved.mode + "）"];
+          if (recArgs.length > 0 && (saved.args ?? []).some((x) => x.includes("{{PROXY_URL}}"))) {
+            parts.push("已補上代理啟動參數");
+          }
+          if (rec.suggest_l3_dir_whitelist && (saved.l3_dir_whitelist ?? []).length > 0) {
+            parts.push("已帶入 L3 目錄白名單");
+          }
+          const proxy = state.proxies.find((p) => p.id === saved.proxy_id) ?? null;
+          const nodeMissing =
+            proto === "any" ? proxy === null : proto === "socks5" ? proxy === null || proxy.protocol !== "socks5" : false;
+          if (nodeMissing) parts.push("請再綁定合適的代理節點");
+          toast(parts.join("，"), "ok");
+          render();
+        } catch (e) {
+          toast("套用推薦配置失敗：" + errText(e), "err");
+          applyBtn.disabled = false;
+        }
+      });
+      actions.append(applyBtn);
+    }
+    const editBtn = el("button", { class: "btn" }, "編輯此軟體設定");
+    editBtn.addEventListener("click", () => openAppModal(probedApp));
+    actions.append(editBtn);
+    body.append(actions);
+  }
+
+  return card("最佳推薦配置 & 當前設定檢查", body);
+}
+
+// renderStepsCard 呈現逐級探測的每一輪時間線；沒有步驟時回傳 null。
+function renderStepsCard(r: probe.Report): HTMLElement | null {
+  const steps = r.steps ?? [];
+  if (steps.length === 0) return null;
+  const st = table(["階段", "模式", "附加參數", "判決", "機制", "Proxy Hits", "系統代理 TCP", "繞過 TCP", "UDP"]);
+  for (const s of steps) {
+    st.body.append(
+      el(
+        "tr",
+        null,
+        el("td", null, s.label || s.stage),
+        el("td", { class: "mono" }, s.stage),
+        el("td", { class: "mono" }, s.added_arg ? s.added_arg : "—"),
+        el("td", null, verdictTag(s.verdict)),
+        el("td", null, mechanismLabel(s.proxy_mechanism)),
+        el("td", { class: "mono" }, String(s.probe_hits)),
+        el("td", { class: "mono" }, String(s.system_proxy_count)),
+        el("td", { class: "mono" }, String(s.bypass_tcp_count)),
+        el("td", { class: "mono" }, String(s.udp_socket_count)),
+      ),
+    );
+  }
+  return card("逐級探測步驟（" + steps.length + " 輪）", st.root);
 }
 
 function renderProbe(host: HTMLElement): void {
@@ -788,6 +1092,7 @@ function renderProbe(host: HTMLElement): void {
   const poll = input("number", pf.poll);
   const injectSel = select(
     [
+      ["auto", "自動逐級探測（推薦：先測環境變數／系統代理，必要時遞增 --proxy-server）"],
       ["env_only", "僅環境變數（測 HTTP_PROXY / HTTPS_PROXY）"],
       ["arg_only", "僅啟動參數（測 --proxy-server={{PROXY_URL}}）"],
       ["env_and_arg", "環境變數＋啟動參數"],
@@ -897,6 +1202,12 @@ function renderProbe(host: HTMLElement): void {
     }
     host.append(el("div", { class: "verdict " + verdictClass(r.verdict) }, ...bannerParts));
 
+    // 推薦配置卡片與逐級步驟時間線：插在判決橫幅之後、Proxy Hits 之前。
+    const recCard = renderRecommendationCard(r);
+    if (recCard) host.append(recCard);
+    const stepsCard = renderStepsCard(r);
+    if (stepsCard) host.append(stepsCard);
+
     // A null array (empty JSON array deserialised as null) must never throw.
     const hitDetails = r.probe_hit_details ?? [];
     const bypassRows = r.bypass_tcp ?? [];
@@ -991,10 +1302,64 @@ function renderProbe(host: HTMLElement): void {
       ),
     );
   }
+  // 清空探測歷史：目前看「全部」時提供清空全部；篩選單一軟體時額外提供僅清空該軟體。
+  const runClearHistory = async (appId: string): Promise<void> => {
+    try {
+      const n = await Service.ClearHistory(appId);
+      toast("已清空 " + n + " 筆探測歷史", n > 0 ? "ok" : "info");
+      await refreshHistory();
+      render();
+    } catch (e) {
+      toast("清空歷史失敗：" + errText(e), "err");
+    }
+  };
+  const clearActions: HTMLElement[] = [];
+  if (state.historyFilter === "") {
+    const clearAll = el("button", { class: "btn danger" }, "清空全部歷史");
+    clearAll.disabled = state.history.length === 0;
+    clearAll.addEventListener("click", () => {
+      confirmDialog("確定要清空全部探測歷史（共 " + state.history.length + " 筆）嗎？此操作無法復原。", () => {
+        void runClearHistory("");
+      });
+    });
+    clearActions.push(clearAll);
+  } else {
+    const filteredName = state.apps.find((a) => a.id === state.historyFilter)?.name ?? state.historyFilter;
+    const clearThis = el("button", { class: "btn danger" }, "清空此軟體歷史");
+    clearThis.disabled = state.history.length === 0;
+    clearThis.addEventListener("click", () => {
+      confirmDialog("確定要清空「" + filteredName + "」的探測歷史（共 " + state.history.length + " 筆）嗎？此操作無法復原。", () => {
+        void runClearHistory(state.historyFilter);
+      });
+    });
+    // 其他軟體可能仍有歷史紀錄，因此「清空全部歷史」在此狀態下保持可點擊。
+    const clearAll = el("button", { class: "btn danger" }, "清空全部歷史");
+    clearAll.addEventListener("click", () => {
+      confirmDialog("確定要清空全部探測歷史嗎？此操作無法復原。", () => {
+        void runClearHistory("");
+      });
+    });
+    clearActions.push(clearThis, clearAll);
+  }
+
   host.append(
     card(
       "探測歷史",
-      el("div", null, el("div", { class: "card-body" }, field("依軟體過濾", filterSel)), hist.root),
+      el(
+        "div",
+        null,
+        el(
+          "div",
+          { class: "card-body" },
+          el(
+            "div",
+            { class: "row" },
+            field("依軟體過濾", filterSel),
+            field("清空歷史", el("div", { class: "inline" }, ...clearActions)),
+          ),
+        ),
+        hist.root,
+      ),
     ),
   );
 }
@@ -1034,7 +1399,7 @@ function renderSessions(host: HTMLElement): void {
   host.append(
     pageHead(
       "運行會話",
-      "每 2 秒自動刷新；停止會關閉整個行程樹（Job Object KILL_ON_JOB_CLOSE）。L3 會話以獨立 ProxiFyre 子進程轉發 TCP+UDP。",
+      "每 2 秒自動刷新；停止會關閉整個行程樹（Job Object KILL_ON_JOB_CLOSE）。「L3 啟動」會在目標行程樹結束後自動停用該 L3 規則並還原設定；「僅規則」常駐生效直到你手動停止。ProxiFyre 以背景靜默方式運行，不彈出黑框。",
       clearBtn,
       ...(hasL3 ? [stopL3] : []),
     ),
@@ -1092,6 +1457,26 @@ function renderSessions(host: HTMLElement): void {
 }
 
 // ------------------------------------------------------------------ L3 引擎
+
+// recoverL3BackupButton 是「還原 L3 設定備份」的唯一按鈕處理器：renderL3 的殘留備份提醒條
+// 與全域崩潰恢復橫幅共用同一份禁用／toast／refreshAll／render 邏輯，避免兩處各自漂移。
+function recoverL3BackupButton(label: string): HTMLButtonElement {
+  const btn = el("button", { class: "btn danger" }, label);
+  btn.addEventListener("click", async () => {
+    btn.disabled = true;
+    try {
+      await Service.RecoverL3Backup();
+      toast("已還原 L3 設定備份", "ok");
+      await refreshAll();
+      render();
+    } catch (e) {
+      toast("還原備份失敗：" + errText(e), "err");
+      btn.disabled = false;
+      render();
+    }
+  });
+  return btn;
+}
 
 // ------------------------------------------------------------------ L3 安裝／卸載／提權
 
@@ -1349,20 +1734,10 @@ function renderL3(host: HTMLElement): void {
     ),
   );
 
-  if (pf?.has_orphan_backup) {
-    const recover = el("button", { class: "btn danger" }, "一鍵還原備份");
-    recover.addEventListener("click", async () => {
-      recover.disabled = true;
-      try {
-        await Service.RecoverL3Backup();
-        toast("已還原 L3 設定備份", "ok");
-        await refreshAll();
-        render();
-      } catch (e) {
-        toast("還原備份失敗：" + errText(e), "err");
-        render();
-      }
-    });
+  // 去重：若上方全域橫幅已顯示未解決的崩潰恢復提示，這裡不再重複渲染同一條殘留備份提醒。
+  const globalCrashUnresolved = state.crashRecovery?.detected === true && state.crashRecovery.resolved !== true;
+  if (pf?.has_orphan_backup && !globalCrashUnresolved) {
+    const recover = recoverL3BackupButton("一鍵還原備份");
     host.append(
       el(
         "div",
@@ -1608,6 +1983,67 @@ function renderL3(host: HTMLElement): void {
 
 // ------------------------------------------------------------------ 主框架
 
+// renderCrashBanner 在所有分頁頂部渲染全域啟動崩潰恢復橫幅：
+// 未解決異常（resolved !== true）為不可誤關的紅色橫幅，直到還原成功自動消退；
+// 啟動時已自動還原（auto_recovered === true）則為可關閉的綠色通知；
+// 使用者事後手動還原成功（resolved 但非 auto_recovered）時橫幅直接不渲染，避免顯示錯誤的綠色通知。
+function renderCrashBanner(host: HTMLElement): void {
+  const cr = state.crashRecovery;
+  if (cr?.detected !== true) return;
+
+  if (cr.resolved !== true) {
+    const texts: HTMLElement[] = [
+      el("div", { class: "notice-title" }, "偵測到前次異常中斷遺留的 L3 設定備份，尚未還原"),
+      el("div", null, cr.detail || "啟動時自動還原未成功，請手動還原備份後再使用 L3。"),
+    ];
+    if (cr.error) texts.push(el("div", { class: "err-text" }, "錯誤原因：" + cr.error));
+    if (cr.config_path) texts.push(el("div", { class: "mono" }, "設定路徑：" + cr.config_path));
+
+    const actions: HTMLElement[] = [];
+    if (cr.needs_admin && state.l3Preflight?.is_admin !== true) {
+      const elevate = el("button", { class: "btn primary" }, "以管理員身分重啟");
+      elevate.addEventListener("click", restartAsAdminFlow);
+      actions.push(elevate, recoverL3BackupButton("重試還原"));
+    } else if (cr.service_conflict) {
+      if (state.view !== "l3") {
+        const go = el("button", { class: "btn" }, "前往 L3 引擎");
+        go.addEventListener("click", () => {
+          state.view = "l3";
+          void onViewChanged();
+        });
+        actions.push(go);
+      }
+      actions.push(recoverL3BackupButton("重試還原"));
+    } else {
+      actions.push(recoverL3BackupButton("一鍵還原備份"));
+    }
+    host.append(el("div", { class: "notice bad" }, el("div", { class: "notice-text" }, ...texts), el("div", { class: "inline" }, ...actions)));
+    return;
+  }
+
+  // 已解決但非啟動時自動還原（使用者手動還原成功）：橫幅自動消退，不顯示綠色通知。
+  if (cr.auto_recovered !== true) return;
+  if (state.crashNoticeDismissed) return;
+  const ok = el("button", { class: "btn" }, "知道了");
+  ok.addEventListener("click", () => {
+    state.crashNoticeDismissed = true;
+    render();
+  });
+  host.append(
+    el(
+      "div",
+      { class: "notice ok" },
+      el(
+        "div",
+        { class: "notice-text" },
+        el("div", { class: "notice-title" }, "已於啟動時自動還原前次異常中斷遺留的 L3 設定備份"),
+        el("div", null, cr.detail || "系統已自動清理殘留備份，無需手動處理。"),
+      ),
+      ok,
+    ),
+  );
+}
+
 function render(): void {
   // 同一分頁重繪時保存 .main 的捲動位置，避免背景輪詢把使用者捲回頂部；
   // 切換分頁時不還原（回到頂部）。
@@ -1629,13 +2065,14 @@ function render(): void {
   const foot = el(
     "div",
     { class: "sidebar-foot" },
-    el("div", { class: "ver" }, "v" + (state.info?.version ?? "1.0.0-m3") + " · 日常 L1 免管理員 · L3 需管理員啟動 · 關閉縮至托盤"),
+    el("div", { class: "ver" }, "v" + (state.info?.version ?? "1.0.0") + " · 日常 L1 免管理員 · L3 需管理員啟動 · 關閉縮至托盤"),
     el("div", null, state.info?.data_path ?? ""),
     quitBtn,
   );
   const main = el("div", { class: "main" });
   root.append(el("div", { class: "layout" }, el("div", { class: "sidebar" }, el("div", { class: "brand" }, "Proxy", el("span", null, "Manager")), nav, foot), main));
   renderNav();
+  renderCrashBanner(main);
   if (state.view === "apps") renderApps(main);
   else if (state.view === "proxies") renderProxies(main);
   else if (state.view === "l3") renderL3(main);
@@ -1659,6 +2096,11 @@ async function boot(): Promise<void> {
     toast("初始化失敗：" + errText(e), "err");
   }
   render();
+  // 啟動時已自動還原殘留備份時，以 toast 主動告知使用者。
+  const cr = state.crashRecovery;
+  if (cr?.detected === true && cr.auto_recovered === true) {
+    toast(cr.detail || "已於啟動時自動還原前次異常中斷遺留的 L3 設定備份", "ok");
+  }
 }
 
 void boot();

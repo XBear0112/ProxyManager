@@ -15,6 +15,7 @@ func main() {
 	duration := flag.Duration("duration", probe.DefaultDuration, "probe window")
 	poll := flag.Duration("poll", nettable.DefaultPollInterval, "connection table poll interval")
 	loopback := flag.Bool("include-loopback-bypass", false, "count non-probe loopback TCP as bypass")
+	mode := flag.String("mode", probe.InjectAuto, "probe injection mode: auto|env_only|arg_only|env_and_arg")
 	flag.Parse()
 
 	command := flag.Args()
@@ -28,6 +29,7 @@ func main() {
 		Duration:              *duration,
 		PollInterval:          *poll,
 		IncludeLoopbackBypass: *loopback,
+		InjectionMode:         *mode,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "l1probe: %v\n", err)
@@ -46,6 +48,10 @@ func main() {
 	fmt.Printf("probe hits    : %d\n", report.ProbeHits)
 	fmt.Printf("bypass tcp    : %d\n", len(report.BypassTCP))
 	fmt.Printf("udp sockets   : %d\n", len(report.UDPSockets))
+	fmt.Printf("steps         : %d\n", len(report.Steps))
+	fmt.Printf("recommended mode : %s\n", report.Recommendation.Mode)
+	fmt.Printf("recommended args : %v\n", report.Recommendation.RecommendedArgs)
+	fmt.Printf("summary       : %s\n", report.Recommendation.Summary)
 	for _, ev := range report.BypassTCP {
 		fmt.Printf("  BYPASS pid=%d %s -> %s:%d\n", ev.PID, ev.Image, ev.RemoteAddr, ev.RemotePort)
 	}

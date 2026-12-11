@@ -5,11 +5,13 @@ import (
 	"embed"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/wailsapp/wails/v2"
@@ -37,6 +39,12 @@ func main() {
 type startupOptions struct {
 	WaitPID uint32
 	View    string
+
+	// L3Watchdog 為 --l3-watchdog：進入無視窗的崩潰清理看門狗模式。
+	L3Watchdog bool
+	// WatchdogParentPID / WatchdogConfigDir 為看門狗監看的父進程與備份目錄。
+	WatchdogParentPID uint32
+	WatchdogConfigDir string
 }
 
 // allowedStartupViews 是 --view 的白名單；無效值一律安全忽略。
@@ -61,6 +69,20 @@ func parseStartupOptions(args []string) startupOptions {
 				}
 				i++
 			}
+		case l3.WatchdogFlag:
+			out.L3Watchdog = true
+		case l3.WatchdogParentPIDFlag:
+			if i+1 < len(args) {
+				if v, err := strconv.ParseUint(strings.TrimSpace(args[i+1]), 10, 32); err == nil {
+					out.WatchdogParentPID = uint32(v)
+				}
+				i++
+			}
+		case l3.WatchdogConfigDirFlag:
+			if i+1 < len(args) {
+				out.WatchdogConfigDir = strings.TrimSpace(args[i+1])
+				i++
+			}
 		case "--view":
 			if i+1 < len(args) {
 				v := strings.ToLower(strings.TrimSpace(args[i+1]))
@@ -74,8 +96,36 @@ func parseStartupOptions(args []string) startupOptions {
 	return out
 }
 
+// startSignalWatcher 在真正收到 OS 終止訊號時執行 onSignal。
+//
+// 回傳的 stop 必須在主流程結束後呼叫：先 signal.Stop 停止投遞、再關閉 done，
+// 讓背景 goroutine 安靜收斂；正常結束時絕不誤觸發 onSignal（signal.NotifyContext
+// 的 stop 會取消 context，反而喚醒 goroutine 對已銷毀的 runtime 呼叫 Quit）。
+func startSignalWatcher(sigCh chan os.Signal, onSignal func()) func() {
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-sigCh:
+			onSignal()
+		case <-done:
+		}
+	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			signal.Stop(sigCh)
+			close(done)
+		})
+	}
+}
+
 func run() error {
 	startup := parseStartupOptions(os.Args[1:])
+	// 看門狗模式必須排在所有初始化之前：不得建立視窗、不得搶 SingleInstanceLock、
+	// 不得讀寫使用者設定檔，只負責在父進程異常終止時還原備份。
+	if startup.L3Watchdog {
+		return l3.RunWatchdog(startup.WatchdogParentPID, startup.WatchdogConfigDir, os.Stdin)
+	}
 	// 提權重啟的新實例必須等舊的非管理員實例釋放 SingleInstanceLock。
 	if startup.WaitPID > 0 {
 		if err := l3.WaitForProcessExit(startup.WaitPID, 15*time.Second); err != nil {
@@ -144,6 +194,7 @@ func run() error {
 		},
 		Quitter: func(ctx context.Context) { quitFunc(ctx) },
 		InitialView: startup.View,
+		L3WatchdogStarter: l3.NewSelfWatchdogStarter(),
 		InstallerPicker: func(ctx context.Context) (string, error) {
 			return wailsruntime.OpenFileDialog(ctx, wailsruntime.OpenDialogOptions{
 				Title: "選擇 ProxiFyre 安裝檔",
@@ -164,7 +215,22 @@ func run() error {
 		return err
 	}
 
-	return wails.Run(&options.App{
+	// 收到系統終止訊號時走與視窗關閉相同的優雅退出路徑，確保 L3 設定被還原、
+	// 背景子進程零殘留。
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	stopSignals := startSignalWatcher(sigCh, func() {
+		ctxMu.Lock()
+		c := appCtx
+		ctxMu.Unlock()
+		if c != nil {
+			quitFunc(c)
+			return
+		}
+		svc.Shutdown(context.Background())
+	})
+
+	runErr := wails.Run(&options.App{
 		Title:     "ProxyManager",
 		Width:     1120,
 		Height:    740,
@@ -222,4 +288,7 @@ func run() error {
 			},
 		},
 	})
+	// 正常結束路徑：先停止訊號投遞再收斂 goroutine，零副作用、零 goroutine 洩漏。
+	stopSignals()
+	return runErr
 }

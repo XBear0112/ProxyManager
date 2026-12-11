@@ -155,7 +155,7 @@ func TestGetAppInfo(t *testing.T) {
 	defer svc.Shutdown(context.Background())
 
 	info := svc.GetAppInfo()
-	if info.Version != "1.0.0-m3" {
+	if info.Version != "1.0.0" {
 		t.Fatalf("version = %q", info.Version)
 	}
 	if info.DataPath != st.Path() {
@@ -634,6 +634,139 @@ func TestRunBypassProbeByAppWritesHistory(t *testing.T) {
 	}
 }
 
+
+// ------------------------------------------------------------------ 推薦配置套用
+
+func TestApplyProbeRecommendation_L1Env(t *testing.T) {
+	st := newStore(t)
+	svc, _ := app.NewService(st, app.Options{})
+	defer svc.Shutdown(context.Background())
+
+	a, err := svc.SaveApp(profile.AppProfile{Name: "app", ExePath: "C:\\apps\\tool.exe", Args: []string{"-x"}, Mode: profile.ModeSystem})
+	if err != nil {
+		t.Fatalf("SaveApp: %v", err)
+	}
+	got, err := svc.ApplyProbeRecommendation(a.ID, probe.Recommendation{
+		Mode:            "L1",
+		AutoInjectedEnv: []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"},
+	})
+	if err != nil {
+		t.Fatalf("ApplyProbeRecommendation: %v", err)
+	}
+	if got.Mode != profile.ModeL1 {
+		t.Fatalf("mode=%q", got.Mode)
+	}
+	if len(got.Args) != 1 || got.Args[0] != "-x" {
+		t.Fatalf("args must stay untouched: %v", got.Args)
+	}
+}
+
+func TestApplyProbeRecommendation_L1ArgIdempotent(t *testing.T) {
+	st := newStore(t)
+	svc, _ := app.NewService(st, app.Options{})
+	defer svc.Shutdown(context.Background())
+
+	a, _ := svc.SaveApp(profile.AppProfile{Name: "app", ExePath: "C:\\apps\\tool.exe", Mode: profile.ModeSystem})
+	rec := probe.Recommendation{Mode: "L1", RecommendedArgs: []string{"--proxy-server={{PROXY_URL}}"}}
+
+	got, err := svc.ApplyProbeRecommendation(a.ID, rec)
+	if err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if len(got.Args) != 1 || got.Args[0] != "--proxy-server={{PROXY_URL}}" {
+		t.Fatalf("args=%v", got.Args)
+	}
+	again, err := svc.ApplyProbeRecommendation(a.ID, rec)
+	if err != nil {
+		t.Fatalf("apply again: %v", err)
+	}
+	if len(again.Args) != 1 {
+		t.Fatalf("must be idempotent, args=%v", again.Args)
+	}
+}
+
+func TestApplyProbeRecommendation_L3Whitelist(t *testing.T) {
+	st := newStore(t)
+	svc, _ := app.NewService(st, app.Options{})
+	defer svc.Shutdown(context.Background())
+
+	a, _ := svc.SaveApp(profile.AppProfile{Name: "app", ExePath: "C:\\apps\\tool.exe", Mode: profile.ModeL1})
+	rec := probe.Recommendation{Mode: "L3", RequiresUDP: true, SuggestL3DirWhitelist: true}
+
+	got, err := svc.ApplyProbeRecommendation(a.ID, rec)
+	if err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if len(got.L3DirWhitelist) != 1 || got.L3DirWhitelist[0] != filepath.Dir("C:\\apps\\tool.exe") {
+		t.Fatalf("whitelist=%v", got.L3DirWhitelist)
+	}
+
+	b, _ := svc.SaveApp(profile.AppProfile{
+		Name: "app2", ExePath: "C:\\apps\\other.exe", Mode: profile.ModeL1,
+		L3DirWhitelist: []string{"D:\\keep"},
+	})
+	got2, err := svc.ApplyProbeRecommendation(b.ID, rec)
+	if err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if len(got2.L3DirWhitelist) != 1 || got2.L3DirWhitelist[0] != "D:\\keep" {
+		t.Fatalf("must never overwrite existing whitelist: %v", got2.L3DirWhitelist)
+	}
+}
+
+func TestApplyProbeRecommendation_SystemAndRejections(t *testing.T) {
+	st := newStore(t)
+	svc, _ := app.NewService(st, app.Options{})
+	defer svc.Shutdown(context.Background())
+
+	a, _ := svc.SaveApp(profile.AppProfile{Name: "app", ExePath: "C:\\apps\\tool.exe", Mode: profile.ModeL1})
+	got, err := svc.ApplyProbeRecommendation(a.ID, probe.Recommendation{Mode: "SYSTEM"})
+	if err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if got.Mode != profile.ModeSystem {
+		t.Fatalf("mode=%q", got.Mode)
+	}
+
+	if _, err := svc.ApplyProbeRecommendation(a.ID, probe.Recommendation{Mode: ""}); err == nil {
+		t.Fatal("empty mode must be rejected")
+	}
+	if _, err := svc.ApplyProbeRecommendation(a.ID, probe.Recommendation{Mode: "L2"}); err == nil {
+		t.Fatal("unknown mode must be rejected")
+	}
+	if _, err := svc.ApplyProbeRecommendation("nope", probe.Recommendation{Mode: "L1"}); err == nil {
+		t.Fatal("unknown app must be rejected")
+	}
+}
+
+func TestRunBypassProbeAutoWritesLastMechanism(t *testing.T) {
+	st := newStore(t)
+	var gotCfg probe.RunConfig
+	svc, _ := app.NewService(st, app.Options{
+		BypassProber: func(ctx context.Context, cfg probe.RunConfig) (*probe.Report, error) {
+			gotCfg = cfg
+			return &probe.Report{
+				Verdict:        probe.VerdictProxiedOnly,
+				ProxyMechanism: probe.MechanismArg,
+				InjectionMode:  probe.InjectAuto,
+			}, nil
+		},
+	})
+	defer svc.Shutdown(context.Background())
+
+	a, _ := svc.SaveApp(profile.AppProfile{Name: "app", ExePath: "C:\\apps\\tool.exe", Mode: profile.ModeL1})
+	if _, err := svc.RunBypassProbe(app.ProbeRequest{AppID: a.ID, InjectionMode: "auto", DurationSec: 1, PollMs: 20}); err != nil {
+		t.Fatalf("RunBypassProbe: %v", err)
+	}
+	if gotCfg.InjectionMode != "auto" {
+		t.Fatalf("cfg mode=%q", gotCfg.InjectionMode)
+	}
+	saved, _ := st.GetApp(a.ID)
+	if saved.LastMechanism != probe.MechanismArg || saved.LastVerdict != probe.VerdictProxiedOnly {
+		t.Fatalf("saved=%+v", saved)
+	}
+}
+
 func TestRunBypassProbeCustomCommand(t *testing.T) {
 	st := newStore(t)
 	svc, _ := app.NewService(st, app.Options{
@@ -785,6 +918,82 @@ func TestGetSystemProxyNormalisesNilEndpoints(t *testing.T) {
 
 	if got := svc.GetSystemProxy(); got.Endpoints == nil {
 		t.Fatal("endpoints must never be nil")
+	}
+}
+
+func TestServiceClearHistory(t *testing.T) {
+	st := newStore(t)
+	svc, err := app.NewService(st, app.Options{})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer svc.Shutdown(context.Background())
+
+	a1, err := svc.SaveApp(profile.AppProfile{
+		Name: "A1", ExePath: `C:\a1.exe`, Mode: profile.ModeL1,
+		LastVerdict: "DIRECT_BYPASS", LastMechanism: "bypass",
+	})
+	if err != nil {
+		t.Fatalf("SaveApp a1: %v", err)
+	}
+	a2, err := svc.SaveApp(profile.AppProfile{Name: "A2", ExePath: `C:\a2.exe`, Mode: profile.ModeL1})
+	if err != nil {
+		t.Fatalf("SaveApp a2: %v", err)
+	}
+	seed := []profile.ProbeHistoryEntry{
+		{ID: "h1", AppID: a1.ID, Verdict: "DIRECT_BYPASS"},
+		{ID: "h2", AppID: a2.ID, Verdict: "PROXIED_ONLY"},
+		{ID: "h3", AppID: a1.ID, Verdict: "DIRECT_BYPASS"},
+		{ID: "h4", AppID: "", Verdict: "NO_NETWORK"},
+	}
+	for _, e := range seed {
+		if err := st.AppendHistory(e); err != nil {
+			t.Fatalf("AppendHistory %s: %v", e.ID, err)
+		}
+	}
+
+	n, err := svc.ClearHistory(a1.ID)
+	if err != nil {
+		t.Fatalf("ClearHistory(appID): %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("removed by appID = %d, want 2", n)
+	}
+	rest := svc.ListHistory("")
+	if len(rest) != 2 {
+		t.Fatalf("remaining = %+v, want 2", rest)
+	}
+	for _, h := range rest {
+		if h.AppID == a1.ID {
+			t.Fatalf("a1 entry survived: %+v", h)
+		}
+	}
+	if got := svc.ListHistory(a1.ID); len(got) != 0 {
+		t.Fatalf("a1 history must be empty: %+v", got)
+	}
+
+	n, err = svc.ClearHistory("")
+	if err != nil {
+		t.Fatalf("ClearHistory(all): %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("removed all = %d, want 2", n)
+	}
+	if got := svc.ListHistory(""); got == nil || len(got) != 0 {
+		t.Fatalf("history must be empty non-nil: %#v", got)
+	}
+
+	n, err = svc.ClearHistory("")
+	if n != 0 || err != nil {
+		t.Fatalf("second ClearHistory(all) = (%d, %v), want (0, nil)", n, err)
+	}
+
+	if got := len(svc.ListApps()); got != 2 {
+		t.Fatalf("apps = %d, want 2", got)
+	}
+	got, ok := st.GetApp(a1.ID)
+	if !ok || got.LastVerdict != "DIRECT_BYPASS" || got.LastMechanism != "bypass" {
+		t.Fatalf("app verdict/mechanism lost: %+v ok=%v", got, ok)
 	}
 }
 
@@ -1276,7 +1485,7 @@ func TestL3RequiresLiveSocks5UDP(t *testing.T) {
 	})
 }
 
-func TestLaunchAppL3HappyPathAndLauncherPersistence(t *testing.T) {
+func TestLaunchAppL3HappyPathAndAutoStopOnExit(t *testing.T) {
 	rec := &l3Recorder{}
 	be := newMockL3(rec)
 	starter := &fakeStarter{onStart: func(jobrunner.LaunchConfig) { rec.add("start") }}
@@ -1343,21 +1552,193 @@ func TestLaunchAppL3HappyPathAndLauncherPersistence(t *testing.T) {
 		t.Fatalf("command = %+v", cfg.Command)
 	}
 
-	// 遊戲啟動器自行退出：L3 規則必須持續生效。
+	// 目標行程樹全部退出：L3 規則必須自動撤銷，後端停止並還原設定。
 	h := starter.handle(0)
 	h.signalExit()
-	waitFor(t, func() bool { return h.closeCount() == 1 }, "target handle released")
+	waitFor(t, func() bool { return be.stopCount() == 1 }, "backend stopped automatically")
 
+	var found bool
 	for _, s := range svc.ListSessions() {
-		if s.ID == sess.ID && !s.Running {
-			t.Fatalf("L3 session must stay running after the launcher exits: %+v", s)
+		if s.ID != sess.ID {
+			continue
+		}
+		found = true
+		if s.Running || s.ExitedAt == nil {
+			t.Fatalf("L3 session must be marked exited after the target exits: %+v", s)
 		}
 	}
-	if be.stopCount() != 0 {
-		t.Fatalf("backend must not be stopped automatically (stop calls = %d)", be.stopCount())
+	if !found {
+		t.Fatal("session record disappeared")
 	}
-	if got := svc.GetL3Status(); !got.Running {
-		t.Fatal("L3 backend must still be running")
+	if got := svc.GetL3Status(); got.Running {
+		t.Fatal("L3 backend must be stopped after the last L3 session exits")
+	}
+}
+
+// treeHandle 模擬「根行程已退出但 Job Object 內仍有子行程」的情境。
+type treeHandle struct {
+	*fakeHandle
+
+	pmu  sync.Mutex
+	pids []uint32
+}
+
+func (h *treeHandle) ListPIDs() ([]uint32, error) {
+	h.pmu.Lock()
+	defer h.pmu.Unlock()
+	return append([]uint32(nil), h.pids...), nil
+}
+
+func (h *treeHandle) setPIDs(pids []uint32) {
+	h.pmu.Lock()
+	h.pids = pids
+	h.pmu.Unlock()
+}
+
+type treeStarter struct {
+	mu      sync.Mutex
+	handles []*treeHandle
+}
+
+func (s *treeStarter) start(cfg jobrunner.LaunchConfig) (app.ProcessHandle, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	h := &treeHandle{fakeHandle: newFakeHandle(uint32(2000 + len(s.handles) + 1))}
+	s.handles = append(s.handles, h)
+	return h, nil
+}
+
+func (s *treeStarter) handle(i int) *treeHandle {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.handles[i]
+}
+
+func newTreeSvc(t *testing.T, be *mockL3Backend, starter *treeStarter, prober func(context.Context, socksprobe.Config) (*socksprobe.Result, error)) *app.Service {
+	t.Helper()
+	st := newStore(t)
+	svc, err := app.NewService(st, app.Options{
+		L3Backend:    be,
+		Starter:      starter.start,
+		SocksProber:  prober,
+		Clock:        fixedClock(time.Date(2026, 12, 10, 5, 0, 0, 0, time.UTC)),
+		BypassProber: func(ctx context.Context, cfg probe.RunConfig) (*probe.Report, error) { return &probe.Report{}, nil },
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	return svc
+}
+
+func TestLaunchAppL3AutoStopHotUpdatesWhenOtherRuleActive(t *testing.T) {
+	rec := &l3Recorder{}
+	be := newMockL3(rec)
+	starter := &fakeStarter{}
+	svc, _ := newL3Svc(t, be, starter, okProber(rec))
+	defer svc.Shutdown(context.Background())
+
+	p := mustSocks5(t, svc, "S")
+	a := mustL3App(t, svc, "appA", `C:\\a.exe`, p.ID)
+	b := mustL3App(t, svc, "appB", `C:\\b.exe`, p.ID)
+
+	sessA, err := svc.LaunchApp(a.ID)
+	if err != nil {
+		t.Fatalf("LaunchApp(A): %v", err)
+	}
+	sessB, err := svc.StartL3Rule(b.ID)
+	if err != nil {
+		t.Fatalf("StartL3Rule(B): %v", err)
+	}
+
+	starter.handle(0).signalExit()
+	waitFor(t, func() bool {
+		for _, s := range svc.ListSessions() {
+			if s.ID == sessA.ID {
+				return !s.Running
+			}
+		}
+		return false
+	}, "app A session marked exited")
+
+	if be.stopCount() != 0 {
+		t.Fatalf("backend must not be stopped while app B rule is active (stop calls = %d)", be.stopCount())
+	}
+	spec := be.lastSpec()
+	if len(spec.Rules) != 1 || spec.Rules[0].AppID != b.ID {
+		t.Fatalf("backend must be hot-updated to only app B's rule, got %+v", spec.Rules)
+	}
+	for _, s := range svc.ListSessions() {
+		if s.ID == sessB.ID && !s.Running {
+			t.Fatalf("app B rule-only session must stay running: %+v", s)
+		}
+	}
+}
+
+func TestLaunchAppL3WaitsForJobTreeBeforeAutoStop(t *testing.T) {
+	rec := &l3Recorder{}
+	be := newMockL3(rec)
+	starter := &treeStarter{}
+	svc := newTreeSvc(t, be, starter, okProber(rec))
+	defer svc.Shutdown(context.Background())
+
+	p := mustSocks5(t, svc, "S")
+	a := mustL3App(t, svc, "game", `C:\\game.exe`, p.ID)
+
+	sess, err := svc.LaunchApp(a.ID)
+	if err != nil {
+		t.Fatalf("LaunchApp: %v", err)
+	}
+	h := starter.handle(0)
+	h.setPIDs([]uint32{4242})
+
+	h.signalExit()
+	// 根行程退出但 Job 內仍有子行程：規則必須維持運行。
+	time.Sleep(900 * time.Millisecond)
+	if be.stopCount() != 0 {
+		t.Fatalf("backend must stay running while the job tree is alive (stop calls = %d)", be.stopCount())
+	}
+	for _, s := range svc.ListSessions() {
+		if s.ID == sess.ID && !s.Running {
+			t.Fatalf("session must stay running while child processes remain: %+v", s)
+		}
+	}
+
+	h.setPIDs(nil)
+	waitFor(t, func() bool { return be.stopCount() == 1 }, "backend stopped after the job tree emptied")
+	for _, s := range svc.ListSessions() {
+		if s.ID == sess.ID && s.Running {
+			t.Fatalf("session must be marked exited: %+v", s)
+		}
+	}
+}
+
+func TestWatchL3AutoStopConcurrentWithStopAndShutdown(t *testing.T) {
+	for i := 0; i < 20; i++ {
+		rec := &l3Recorder{}
+		be := newMockL3(rec)
+		starter := &fakeStarter{}
+		svc, _ := newL3Svc(t, be, starter, okProber(rec))
+
+		p := mustSocks5(t, svc, "S")
+		a := mustL3App(t, svc, "game", `C:\\game.exe`, p.ID)
+		sess, err := svc.LaunchApp(a.ID)
+		if err != nil {
+			t.Fatalf("LaunchApp: %v", err)
+		}
+
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() { defer wg.Done(); starter.handle(0).signalExit() }()
+		go func() { defer wg.Done(); _ = svc.StopSession(sess.ID) }()
+		go func() { defer wg.Done(); svc.Shutdown(context.Background()) }()
+
+		done := make(chan struct{})
+		go func() { wg.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("deadlock between watchL3 auto-stop, StopSession and Shutdown")
+		}
 	}
 }
 
@@ -1979,3 +2360,161 @@ func TestGetL3InstallStateForwardsBusy(t *testing.T) {
 		t.Fatal("state must be forwarded from installer")
 	}
 }
+
+func TestListAppPresetsReturnsIndependentCopies(t *testing.T) {
+	rec := &l3Recorder{}
+	svc, _ := newL3Svc(t, newMockL3(rec), &fakeStarter{}, okProber(rec))
+
+	first := svc.ListAppPresets()
+	if len(first) < 4 {
+		t.Fatalf("expected at least 4 presets, got %d", len(first))
+	}
+	want := len(profile.DefaultAppPresets())
+	first[0].Name = "MUTATED"
+	first[0].Args = append(first[0].Args, "--mutated")
+
+	second := svc.ListAppPresets()
+	if second[0].Name == "MUTATED" {
+		t.Fatal("presets must be deep copies")
+	}
+	if len(second[0].Args) != len(profile.DefaultAppPresets()[0].Args) || want != len(second) {
+		t.Fatalf("preset args were shared between calls: %+v", second[0])
+	}
+}
+
+func TestStartupCrashRecoveryNoOrphanBackup(t *testing.T) {
+	rec := &l3Recorder{}
+	be := newMockL3(rec)
+	svc, _ := newL3Svc(t, be, &fakeStarter{}, okProber(rec))
+
+	svc.Startup(context.Background())
+
+	rep := svc.GetCrashRecovery()
+	if !rep.Checked || rep.Detected || rep.AutoRecovered || rep.Error != "" {
+		t.Fatalf("unexpected report %+v", rep)
+	}
+	if be.recoverCount() != 0 {
+		t.Fatal("must not recover when no orphan backup exists")
+	}
+	if rep.CheckedAt == nil {
+		t.Fatal("CheckedAt must be set")
+	}
+}
+
+func TestStartupCrashRecoveryAutoRestores(t *testing.T) {
+	rec := &l3Recorder{}
+	be := newMockL3(rec)
+	be.preflight = l3.PreflightReport{HasOrphanBackup: true, IsAdmin: true, ConfigPath: `C:\cfg\app-config.json`}
+	svc, _ := newL3Svc(t, be, &fakeStarter{}, okProber(rec))
+
+	svc.Startup(context.Background())
+
+	rep := svc.GetCrashRecovery()
+	if !rep.Detected || !rep.AutoRecovered || !rep.Resolved || rep.NeedsAdmin || rep.ServiceConflict {
+		t.Fatalf("unexpected report %+v", rep)
+	}
+	if be.recoverCount() != 1 {
+		t.Fatalf("RecoverBackup called %d times, want 1", be.recoverCount())
+	}
+	if rep.ConfigPath == "" {
+		t.Fatal("ConfigPath must be reported")
+	}
+}
+
+func TestStartupCrashRecoverySkipsOnServiceConflict(t *testing.T) {
+	rec := &l3Recorder{}
+	be := newMockL3(rec)
+	be.preflight = l3.PreflightReport{HasOrphanBackup: true, IsAdmin: true, ServiceConflict: true}
+	svc, _ := newL3Svc(t, be, &fakeStarter{}, okProber(rec))
+
+	svc.Startup(context.Background())
+
+	rep := svc.GetCrashRecovery()
+	if !rep.Detected || rep.AutoRecovered || rep.Resolved || !rep.ServiceConflict {
+		t.Fatalf("unexpected report %+v", rep)
+	}
+	if be.recoverCount() != 0 {
+		t.Fatal("must never auto-restore while the service is running")
+	}
+	if rep.Detail == "" {
+		t.Fatal("conflict must be explained")
+	}
+}
+
+func TestStartupCrashRecoveryFailureThenManualRecoverClearsState(t *testing.T) {
+	rec := &l3Recorder{}
+	be := newMockL3(rec)
+	be.preflight = l3.PreflightReport{HasOrphanBackup: true, IsAdmin: false}
+	be.recoverErr = errors.New("access denied")
+	svc, _ := newL3Svc(t, be, &fakeStarter{}, okProber(rec))
+
+	svc.Startup(nil)
+
+	rep := svc.GetCrashRecovery()
+	if !rep.Detected || rep.AutoRecovered || !rep.NeedsAdmin || rep.Error == "" {
+		t.Fatalf("unexpected report %+v", rep)
+	}
+
+	be.mu.Lock()
+	be.recoverErr = nil
+	be.mu.Unlock()
+	if err := svc.RecoverL3Backup(); err != nil {
+		t.Fatalf("RecoverL3Backup: %v", err)
+	}
+	rep = svc.GetCrashRecovery()
+	// 手動還原必須標記為已解決，但絕不可宣稱是「啟動時自動還原」。
+	if !rep.Resolved || rep.AutoRecovered || rep.NeedsAdmin || rep.ServiceConflict || rep.Error != "" {
+		t.Fatalf("manual recovery must mark resolved without claiming auto-recovery, got %+v", rep)
+	}
+}
+
+func TestStartupCrashRecoveryFailureAsAdminDoesNotAskForElevation(t *testing.T) {
+	rec := &l3Recorder{}
+	be := newMockL3(rec)
+	be.preflight = l3.PreflightReport{HasOrphanBackup: true, IsAdmin: true}
+	be.recoverErr = errors.New("disk locked")
+	svc, _ := newL3Svc(t, be, &fakeStarter{}, okProber(rec))
+
+	svc.Startup(context.Background())
+
+	rep := svc.GetCrashRecovery()
+	if !rep.Detected || rep.AutoRecovered || rep.Resolved {
+		t.Fatalf("unexpected report %+v", rep)
+	}
+	if rep.NeedsAdmin {
+		t.Fatal("must not ask for elevation when already running as administrator")
+	}
+	if rep.Error == "" {
+		t.Fatal("error must be reported")
+	}
+	if strings.Contains(rep.Detail, "系統管理員身分重新啟動") {
+		t.Fatalf("detail must not ask for elevation, got %q", rep.Detail)
+	}
+	if !strings.Contains(rep.Detail, "手動還原") {
+		t.Fatalf("detail must guide a manual recovery, got %q", rep.Detail)
+	}
+}
+
+func TestGetCrashRecoverySnapshotIsDetached(t *testing.T) {
+	rec := &l3Recorder{}
+	be := newMockL3(rec)
+	be.preflight = l3.PreflightReport{HasOrphanBackup: true, IsAdmin: true}
+	svc, _ := newL3Svc(t, be, &fakeStarter{}, okProber(rec))
+	svc.Startup(context.Background())
+
+	rep := svc.GetCrashRecovery()
+	if rep.CheckedAt == nil {
+		t.Fatal("CheckedAt must be set")
+	}
+	*rep.CheckedAt = time.Time{}
+	rep.Detail = "MUTATED"
+
+	fresh := svc.GetCrashRecovery()
+	if fresh.CheckedAt == nil || fresh.CheckedAt.IsZero() {
+		t.Fatal("CheckedAt must be a detached copy")
+	}
+	if fresh.Detail == "MUTATED" {
+		t.Fatal("report must be a snapshot")
+	}
+}
+

@@ -376,6 +376,146 @@ func TestHistoryAppendFilterOrderAndTruncation(t *testing.T) {
 	}
 }
 
+func TestClearHistory(t *testing.T) {
+	t.Run("empty history is a no-op without writing", func(t *testing.T) {
+		s, path := newTempStore(t)
+		n, err := s.ClearHistory("")
+		if n != 0 || err != nil {
+			t.Fatalf("ClearHistory all on empty = (%d, %v), want (0, nil)", n, err)
+		}
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("no-op clear must not create the data file, stat err = %v", err)
+		}
+		if got := s.ListHistory(""); got == nil || len(got) != 0 {
+			t.Fatalf("history must stay empty non-nil: %#v", got)
+		}
+	})
+
+	t.Run("by app id keeps other apps and custom commands", func(t *testing.T) {
+		s, _ := newTempStore(t)
+		base := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+		seed := []ProbeHistoryEntry{
+			{ID: "h1", AppID: "a1", Verdict: "v"},
+			{ID: "h2", AppID: "a2", Verdict: "v"},
+			{ID: "h3", AppID: "", Verdict: "v"},
+			{ID: "h4", AppID: "a1", Verdict: "v"},
+		}
+		for i, e := range seed {
+			e.Timestamp = base.Add(time.Duration(i) * time.Minute)
+			if err := s.AppendHistory(e); err != nil {
+				t.Fatalf("append %s: %v", e.ID, err)
+			}
+		}
+
+		n, err := s.ClearHistory("  a1  ")
+		if err != nil {
+			t.Fatalf("ClearHistory: %v", err)
+		}
+		if n != 2 {
+			t.Fatalf("removed = %d, want 2", n)
+		}
+
+		got := s.ListHistory("")
+		if len(got) != 2 {
+			t.Fatalf("remaining = %+v, want 2 entries", got)
+		}
+		if got[0].ID != "h3" || got[1].ID != "h2" {
+			t.Fatalf("order/keep violated: %+v", got)
+		}
+		for _, h := range got {
+			if h.AppID == "a1" {
+				t.Fatalf("a1 entry survived: %+v", h)
+			}
+		}
+		if left := s.ListHistory("a1"); len(left) != 0 {
+			t.Fatalf("filtered list must be empty: %+v", left)
+		}
+	})
+
+	t.Run("unknown app id is a no-op", func(t *testing.T) {
+		s, path := newTempStore(t)
+		if err := s.AppendHistory(ProbeHistoryEntry{ID: "h1", AppID: "a1", Verdict: "v"}); err != nil {
+			t.Fatalf("append: %v", err)
+		}
+		before, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		n, err := s.ClearHistory("ghost")
+		if n != 0 || err != nil {
+			t.Fatalf("ClearHistory(ghost) = (%d, %v), want (0, nil)", n, err)
+		}
+		after, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read back: %v", err)
+		}
+		if string(before) != string(after) {
+			t.Fatalf("no-op clear rewrote disk: %q -> %q", before, after)
+		}
+		if len(s.ListHistory("")) != 1 {
+			t.Fatalf("history must be untouched: %+v", s.ListHistory(""))
+		}
+	})
+
+	t.Run("clear all keeps apps proxies and l3", func(t *testing.T) {
+		s, path := newTempStore(t)
+		if err := s.UpsertProxy(ProxyProfile{ID: "p1", Name: "P", Protocol: ProtocolSOCKS5, Host: "127.0.0.1", Port: 1080}); err != nil {
+			t.Fatalf("UpsertProxy: %v", err)
+		}
+		if err := s.UpsertApp(AppProfile{
+			ID: "a1", Name: "A", ExePath: `C:\app.exe`, ProxyID: "p1",
+			LastVerdict: "DIRECT_BYPASS", LastMechanism: "bypass",
+		}); err != nil {
+			t.Fatalf("UpsertApp: %v", err)
+		}
+		if err := s.SaveL3Settings(L3Settings{ProxiFyrePath: `C:\pf\ProxiFyre.exe`, LogLevel: "Info"}); err != nil {
+			t.Fatalf("SaveL3Settings: %v", err)
+		}
+		for _, id := range []string{"h1", "h2", "h3"} {
+			if err := s.AppendHistory(ProbeHistoryEntry{ID: id, AppID: "a1", Verdict: "v"}); err != nil {
+				t.Fatalf("append %s: %v", id, err)
+			}
+		}
+
+		n, err := s.ClearHistory("")
+		if err != nil {
+			t.Fatalf("ClearHistory: %v", err)
+		}
+		if n != 3 {
+			t.Fatalf("removed = %d, want 3", n)
+		}
+		if got := s.ListHistory(""); got == nil || len(got) != 0 {
+			t.Fatalf("history must be empty non-nil: %#v", got)
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		if !strings.Contains(string(raw), "\"history\": []") {
+			t.Fatalf("history must serialise as []: %s", raw)
+		}
+
+		reloaded, err := NewStore(path)
+		if err != nil {
+			t.Fatalf("reload: %v", err)
+		}
+		if got := reloaded.ListHistory(""); got == nil || len(got) != 0 {
+			t.Fatalf("reloaded history must be empty non-nil: %#v", got)
+		}
+		if len(reloaded.ListProxies()) != 1 {
+			t.Fatalf("proxies lost: %+v", reloaded.ListProxies())
+		}
+		a, ok := reloaded.GetApp("a1")
+		if !ok || a.LastVerdict != "DIRECT_BYPASS" || a.LastMechanism != "bypass" {
+			t.Fatalf("app verdict/mechanism lost: %+v ok=%v", a, ok)
+		}
+		l3 := reloaded.GetL3Settings()
+		if l3.ProxiFyrePath != `C:\pf\ProxiFyre.exe` || l3.LogLevel != "Info" {
+			t.Fatalf("l3 settings lost: %+v", l3)
+		}
+	})
+}
+
 func TestDefensiveCopies(t *testing.T) {
 	s, _ := newTempStore(t)
 

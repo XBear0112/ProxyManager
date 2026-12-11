@@ -3,8 +3,8 @@ id: 2026-12-09-per-app-proxy-manager-plan
 title: "單軟體分級代理管理器（Per-App Proxy Manager）執行計劃"
 source_idea: "../ideas/2026-12-09-per-app-proxy-manager.md"
 created: 2026-12-09
-updated: 2026-12-09
-status: draft # draft | active | paused | completed | dropped
+updated: 2026-12-11
+status: completed # draft | active | paused | completed | dropped
 ---
 
 # 單軟體分級代理管理器（Per-App Proxy Manager）執行計劃
@@ -50,7 +50,7 @@ status: draft # draft | active | paused | completed | dropped
 | 階段 | 交付物 | 驗證方式 | 預計投入／時程 |
 |---|---|---|---|
 | **M0：環境前置與驗證收尾** | 獨立專案倉庫骨架；安裝本機 Go 與 Wails CLI；待手邊有實測目標時補完 Spike 1（L3 實機驅動載入）與 Spike 3（純 Go 雙進程 Watchdog） | `go version`、`wails doctor` 正常通過；`run-spike1-admin.ps1 -DryRun` 驗證本機上游 SOCKS5；Watchdog 強殺主進程後 Helper 3 秒內自動退出 | 0.5–1 小時（主要為工具鏈安裝） |
-| **M1：Go 核心引擎（L1 啟動 + 繞過探針 + 上游自檢）** | 將已驗證的 [l1_probe.py](../spikes/2026-12-09-per-app-proxy-manager/spike2-l1-probe/l1_probe.py) 移植為 Go 模組（`probe`、`jobrunner`、`nettable`、`socksprobe`、`profile` 持久化） | `go test ./...` 離線接縫測試全過（覆蓋 `NO_NETWORK` / `PROXIED_ONLY` / `DIRECT_BYPASS` / `MIXED_BYPASS` 孫進程歸因 / `LISTEN` 過濾 / Job 零殘留）＋ `curl.exe` 實機冒煙 | 1–2 次專注開發會話 |
+| **M1：Go 核心引擎（L1 啟動 + 繞過探針 + 上游自檢）** | 將已驗證的 [l1_probe.py](./spikes/l1_probe.py) 移植為 Go 模組（`probe`、`jobrunner`、`nettable`、`socksprobe`、`profile` 持久化） | `go test ./...` 離線接縫測試全過（覆蓋 `NO_NETWORK` / `PROXIED_ONLY` / `DIRECT_BYPASS` / `MIXED_BYPASS` 孫進程歸因 / `LISTEN` 過濾 / Job 零殘留）＋ `curl.exe` 實機冒煙 | 1–2 次專注開發會話 |
 | **M2：Wails 輕量桌面 GUI（v0.1 純 L1 可用版）** | 桌面介面：軟體清單管理、代理 Profile CRUD、一鍵「探測繞過」即時顯示結果與建議層級（L1/L3）、L1 啟動參數編輯與一鍵啟動、系統托盤 | 手動實機測 2–3 個本地開發工具／CLI，確認免權限可完整管理與探測，打包單檔體積與常駐記憶體達標 | 1–2 次專注開發會話 |
 | **M3：`L3Backend` 接缝 + `ProxiFyreAdapter`（v1.0 完整版）** | `L3Backend` 介面、外掛存在與驅動檢查、JSON 規則檔生成／備份還原、單軟體 L3 啟停、上游 UDP Associate 強制前置檢查、進程名＋目錄白名單配置 | Mock Adapter 單元測試全過；實機（管理員權限）搭配 1 個原生軟體或遊戲驗證 TCP+UDP 走代理、非目標軟體零影響、退出後配置完整還原 | 1–2 次專注開發會話 |
 | **M4：穩定性加固與收尾** | 常用預設範本（Electron / CLI / 遊戲啟動器）、異常崩潰清理流程、使用說明文件、完成雙軸 `code-review` | 強殺主進程測試零殘留；全量 `go test` + 前端建置通過；`code-review` 無未閉環嚴重缺陷 | 1 次收尾會話 |
@@ -68,8 +68,8 @@ status: draft # draft | active | paused | completed | dropped
 
 ## 6. 立即行動清單（Next Actions）
 
-- [ ] 確認新專案程式碼存放位置（建議在 `d:\Desktop\WorkSpace\` 下建立獨立專案目錄，例如 `PerAppProxyManager/`，保持本 `Brainstorming` 工作區純粹存放靈感、Spike 與計劃）
-- [ ] 安裝本機 Go 工具鏈與 Wails CLI（`winget install GoLang.Go` 後安裝 Wails 並執行 `wails doctor` 驗證）
-- [ ] 在新專案初始化 `AGENTS.md`（可複用本工作區的 Project Agent Kit 規範）並啟動 **M1（Go 版 L1 探針＋啟動器＋接縫測試）**
-- [ ] 下載並安裝 `ProxiFyre`（v2.9.0+）與 NDISAPI 驅動，搭配 [run-spike1-admin.ps1](../spikes/2026-12-09-per-app-proxy-manager/spike1-windivert/run-spike1-admin.ps1) 完成一次上游 SOCKS5 TCP/UDP 驗證，為 **M3** 鋪路
-- [ ] 開始實際寫碼時，確認是否按里程碑逐階段交由 MiniMax 執行並由 Antigravity 獨立審查
+- [x] 確認新專案程式碼存放位置（建議在 `d:\Desktop\WorkSpace\` 下建立獨立專案目錄，例如 `PerAppProxyManager/`，保持本 `Brainstorming` 工作區純粹存放靈感、Spike 與計劃）
+- [x] 安裝本機 Go 工具鏈與 Wails CLI（`winget install GoLang.Go` 後安裝 Wails 並執行 `wails doctor` 驗證）
+- [x] 在新專案初始化 `AGENTS.md`（可複用本工作區的 Project Agent Kit 規範）並啟動 **M1（Go 版 L1 探針＋啟動器＋接縫測試）**
+- [x] 下載並安裝 `ProxiFyre`（v2.9.0+）與 NDISAPI 驅動，搭配 [run-spike1-admin.ps1](./spikes/run-spike1-admin.ps1) 完成一次上游 SOCKS5 TCP/UDP 驗證，為 **M3** 鋪路
+- [x] 開始實際寫碼時，確認是否按里程碑逐階段交由 MiniMax 執行並由 Antigravity 獨立審查

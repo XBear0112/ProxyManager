@@ -18,6 +18,55 @@ export namespace app {
 	        this.initial_view = source["initial_view"];
 	    }
 	}
+	export class CrashRecoveryReport {
+	    checked: boolean;
+	    detected: boolean;
+	    auto_recovered: boolean;
+	    resolved: boolean;
+	    needs_admin: boolean;
+	    service_conflict: boolean;
+	    config_path?: string;
+	    detail?: string;
+	    error?: string;
+	    // Go type: time
+	    checked_at?: any;
+	
+	    static createFrom(source: any = {}) {
+	        return new CrashRecoveryReport(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.checked = source["checked"];
+	        this.detected = source["detected"];
+	        this.auto_recovered = source["auto_recovered"];
+	        this.resolved = source["resolved"];
+	        this.needs_admin = source["needs_admin"];
+	        this.service_conflict = source["service_conflict"];
+	        this.config_path = source["config_path"];
+	        this.detail = source["detail"];
+	        this.error = source["error"];
+	        this.checked_at = this.convertValues(source["checked_at"], null);
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
 	export class L3InstallRequest {
 	    source: string;
 	    local_path: string;
@@ -414,6 +463,62 @@ export namespace probe {
 	        this.timestamp = source["timestamp"];
 	    }
 	}
+	export class ProbeStep {
+	    stage: string;
+	    label: string;
+	    added_arg?: string;
+	    verdict: string;
+	    proxy_mechanism: string;
+	    probe_hits: number;
+	    system_proxy_count: number;
+	    bypass_tcp_count: number;
+	    udp_socket_count: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new ProbeStep(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.stage = source["stage"];
+	        this.label = source["label"];
+	        this.added_arg = source["added_arg"];
+	        this.verdict = source["verdict"];
+	        this.proxy_mechanism = source["proxy_mechanism"];
+	        this.probe_hits = source["probe_hits"];
+	        this.system_proxy_count = source["system_proxy_count"];
+	        this.bypass_tcp_count = source["bypass_tcp_count"];
+	        this.udp_socket_count = source["udp_socket_count"];
+	    }
+	}
+	export class Recommendation {
+	    mode: string;
+	    summary: string;
+	    auto_injected_env: string[];
+	    recommended_args: string[];
+	    required_proxy_protocol?: string;
+	    requires_udp: boolean;
+	    suggest_l3_dir_whitelist: boolean;
+	    also_supports_system?: boolean;
+	    notes: string[];
+	
+	    static createFrom(source: any = {}) {
+	        return new Recommendation(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.mode = source["mode"];
+	        this.summary = source["summary"];
+	        this.auto_injected_env = source["auto_injected_env"];
+	        this.recommended_args = source["recommended_args"];
+	        this.required_proxy_protocol = source["required_proxy_protocol"];
+	        this.requires_udp = source["requires_udp"];
+	        this.suggest_l3_dir_whitelist = source["suggest_l3_dir_whitelist"];
+	        this.also_supports_system = source["also_supports_system"];
+	        this.notes = source["notes"];
+	    }
+	}
 	export class SystemProxyStatus {
 	    enabled: boolean;
 	    raw_server: string;
@@ -467,6 +572,8 @@ export namespace probe {
 	    job_pids_seen: number[];
 	    command: string[];
 	    system_proxy: SystemProxyStatus;
+	    steps: ProbeStep[];
+	    recommendation: Recommendation;
 	
 	    static createFrom(source: any = {}) {
 	        return new Report(source);
@@ -492,6 +599,8 @@ export namespace probe {
 	        this.job_pids_seen = source["job_pids_seen"];
 	        this.command = source["command"];
 	        this.system_proxy = this.convertValues(source["system_proxy"], SystemProxyStatus);
+	        this.steps = this.convertValues(source["steps"], ProbeStep);
+	        this.recommendation = this.convertValues(source["recommendation"], Recommendation);
 	    }
 	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {
@@ -517,6 +626,38 @@ export namespace probe {
 
 export namespace profile {
 	
+	export class AppPreset {
+	    id: string;
+	    name: string;
+	    category: string;
+	    description: string;
+	    default_name: string;
+	    exe_placeholder: string;
+	    mode: string;
+	    args?: string[];
+	    no_proxy?: string;
+	    extra_env?: Record<string, string>;
+	    l3_dir_hint?: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new AppPreset(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.id = source["id"];
+	        this.name = source["name"];
+	        this.category = source["category"];
+	        this.description = source["description"];
+	        this.default_name = source["default_name"];
+	        this.exe_placeholder = source["exe_placeholder"];
+	        this.mode = source["mode"];
+	        this.args = source["args"];
+	        this.no_proxy = source["no_proxy"];
+	        this.extra_env = source["extra_env"];
+	        this.l3_dir_hint = source["l3_dir_hint"];
+	    }
+	}
 	export class AppProfile {
 	    id: string;
 	    name: string;
@@ -529,6 +670,7 @@ export namespace profile {
 	    extra_env?: Record<string, string>;
 	    l3_dir_whitelist?: string[];
 	    last_verdict?: string;
+	    last_mechanism?: string;
 	    // Go type: time
 	    updated_at: any;
 	
@@ -549,6 +691,7 @@ export namespace profile {
 	        this.extra_env = source["extra_env"];
 	        this.l3_dir_whitelist = source["l3_dir_whitelist"];
 	        this.last_verdict = source["last_verdict"];
+	        this.last_mechanism = source["last_mechanism"];
 	        this.updated_at = this.convertValues(source["updated_at"], null);
 	    }
 	

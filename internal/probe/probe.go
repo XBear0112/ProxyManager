@@ -28,7 +28,7 @@ type RunConfig struct {
 	Duration              time.Duration
 	PollInterval          time.Duration
 	IncludeLoopbackBypass bool
-	// InjectionMode is "", env_only, arg_only or env_and_arg. Empty means
+	// InjectionMode is "", env_only, arg_only, env_and_arg or auto. Empty means
 	// env_and_arg when the command carries {{PROXY_URL}}, env_only otherwise.
 	InjectionMode string
 	// SystemProxyOverride replaces the registry read; nil means read the real
@@ -56,6 +56,10 @@ type Report struct {
 	JobPIDsSeen      []uint32            `json:"job_pids_seen"`
 	Command          []string            `json:"command"`
 	SystemProxy      SystemProxyStatus   `json:"system_proxy"`
+	// Steps 是逐輪時間線；即使手動單輪模式也會有 1 筆，讓前端渲染統一。
+	Steps []ProbeStep `json:"steps"`
+	// Recommendation 是結構化的最佳推薦配置。
+	Recommendation Recommendation `json:"recommendation"`
 }
 
 func hasPlaceholder(args []string) bool {
@@ -83,11 +87,40 @@ func ResolveInjectionMode(mode string, command []string) (string, error) {
 		return InjectEnvOnly, nil
 	}
 	switch m {
-	case InjectEnvOnly, InjectArgOnly, InjectEnvAndArg:
+	case InjectEnvOnly, InjectArgOnly, InjectEnvAndArg, InjectAuto:
 		return m, nil
 	default:
 		return "", fmt.Errorf("probe: unknown injection mode %q", m)
 	}
+}
+
+func stepFromReport(rep *Report, stage, addedArg, label string) ProbeStep {
+	return ProbeStep{
+		Stage:            stage,
+		Label:            label,
+		AddedArg:         addedArg,
+		Verdict:          rep.Verdict,
+		ProxyMechanism:   rep.ProxyMechanism,
+		ProbeHits:        rep.ProbeHits,
+		SystemProxyCount: len(rep.SystemProxyTCP),
+		BypassTCPCount:   len(rep.BypassTCP),
+		UDPSocketCount:   len(rep.UDPSockets),
+	}
+}
+
+func stripPlaceholderArgs(command []string) []string {
+	out := make([]string, 0, len(command))
+	if len(command) == 0 {
+		return out
+	}
+	out = append(out, command[0])
+	for _, a := range command[1:] {
+		if strings.Contains(a, ProxyURLPlaceholder) {
+			continue
+		}
+		out = append(out, a)
+	}
+	return out
 }
 
 // Run launches the target inside a Job Object behind the local probe proxy,
@@ -117,6 +150,81 @@ func Run(ctx context.Context, cfg RunConfig) (*Report, error) {
 	if err != nil {
 		return nil, err
 	}
+	if effectiveMode == InjectAuto {
+		return runAuto(ctx, cfg)
+	}
+
+	rep, err := runSingle(ctx, cfg, effectiveMode)
+	if err != nil {
+		return nil, err
+	}
+	rep.Steps = []ProbeStep{stepFromReport(rep, effectiveMode, "", "單輪探測："+effectiveMode)}
+	rep.Recommendation = BuildRecommendation(rep)
+	return rep, nil
+}
+
+// runAuto 執行智慧逐級探測：第 1 輪純測環境變數／系統代理，
+// 必要時自動遞增第 2 輪測試啟動參數。
+func runAuto(ctx context.Context, cfg RunConfig) (*Report, error) {
+	cfg1 := cfg
+	cfg1.InjectionMode = InjectEnvOnly
+	// 第 1 輪必須剔除佔位符參數，避免把未展開的字面 {{PROXY_URL}} 傳給程式。
+	cfg1.Command = stripPlaceholderArgs(cfg.Command)
+
+	rep1, err := runSingle(ctx, cfg1, InjectEnvOnly)
+	if err != nil {
+		return nil, err
+	}
+	steps := []ProbeStep{stepFromReport(rep1, InjectEnvOnly, "", "第 1 輪：環境變數／系統代理檢測")}
+
+	// 早停：使用者取消、已確認吃環境變數、或完全無網路活動。
+	if ctx.Err() != nil || rep1.Verdict == VerdictProxiedOnly || rep1.Verdict == VerdictNoNetwork {
+		rep1.Steps = steps
+		rep1.InjectionMode = InjectAuto
+		rep1.Recommendation = BuildRecommendation(rep1)
+		return rep1, nil
+	}
+
+	mode2 := InjectArgOnly
+	if rep1.Verdict == VerdictMixedBypass {
+		mode2 = InjectEnvAndArg
+	}
+
+	cmd2 := make([]string, 0, len(cfg.Command)+1)
+	cmd2 = append(cmd2, cfg.Command...)
+	added := ""
+	if !hasPlaceholder(cmd2[1:]) {
+		cmd2 = append(cmd2, DefaultArgProxyFlag)
+		added = DefaultArgProxyFlag
+	}
+
+	cfg2 := cfg
+	cfg2.Command = cmd2
+	cfg2.InjectionMode = mode2
+
+	rep2, err := runSingle(ctx, cfg2, mode2)
+	if err != nil {
+		return nil, err
+	}
+	steps = append(steps, stepFromReport(rep2, mode2, added, "第 2 輪：遞增啟動參數（--proxy-server）檢測"))
+
+	main := rep1
+	if rep2.Verdict == VerdictProxiedOnly {
+		main = rep2
+	}
+	main.Steps = steps
+	main.InjectionMode = InjectAuto
+	main.Recommendation = BuildRecommendation(main)
+	if main == rep2 && rep1.Verdict == VerdictSystemProxyOnly {
+		main.Recommendation.AlsoSupportsSystem = true
+		main.Recommendation.Notes = append(main.Recommendation.Notes,
+			"此軟體預設也跟隨 Windows 系統代理，若無需指定獨立節點亦可改用原生啟動（SYSTEM）。")
+	}
+	return main, nil
+}
+
+// runSingle 執行單輪探測並回傳未附 Steps／Recommendation 的報告。
+func runSingle(ctx context.Context, cfg RunConfig, effectiveMode string) (*Report, error) {
 	// Fail before any resource exists, so a misconfigured arg_only probe can
 	// never leave a listener or a job behind.
 	if effectiveMode == InjectArgOnly && !hasPlaceholder(cfg.Command[1:]) {
@@ -209,5 +317,7 @@ func Run(ctx context.Context, cfg RunConfig) (*Report, error) {
 		JobPIDsSeen:      snap.JobPIDsSeen,
 		Command:          cfg.Command,
 		SystemProxy:      sysProxy,
+		Steps:            []ProbeStep{},
+		Recommendation:   Recommendation{AutoInjectedEnv: []string{}, RecommendedArgs: []string{}, Notes: []string{}},
 	}, nil
 }

@@ -224,6 +224,32 @@ table.apps-table .inline-select { width: 100%; max-width: none; height: 30px; }
 }
 .notice.warn { background: #2b1f0e; border-color: #6b3d17; color: #f0c987; }
 .notice.bad { background: #2a1513; border-color: #5a2b28; color: #ffb3ad; }
+.notice.ok { background: #0f2417; border-color: #1f5d2b; color: #9be7a8; }
+.notice .notice-title { font-weight: 700; margin-bottom: 2px; }
+.notice .inline { flex: 0 0 auto; flex-wrap: wrap; justify-content: flex-end; }
+
+/* 新增軟體彈窗：常用預設範本（一鍵套用） */
+.preset-section {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #101722;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.preset-title { font-size: 12.5px; font-weight: 600; color: var(--text); }
+.preset-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.preset-btn {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  background: var(--panel-2); color: var(--text);
+  border: 1px solid var(--line); border-radius: 8px;
+  padding: 8px 10px; font-size: 12.5px; font-family: inherit; cursor: pointer; text-align: left;
+}
+.preset-btn:hover { border-color: #3d4b5e; background: #232c3b; }
+.preset-btn.active { border-color: var(--accent); background: #1f2d44; box-shadow: 0 0 0 1px var(--accent) inset; }
+.preset-btn .preset-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.preset-desc { font-size: 12px; line-height: 1.6; color: var(--muted); min-height: 19px; }
 .notice-text { flex: 1 1 auto; }
 .issue-list { margin: 12px 0 0; padding-left: 18px; color: #ffb3ad; font-size: 12.5px; line-height: 1.7; }
 .err-text { color: var(--bad); font-weight: 600; }
@@ -247,3 +273,13 @@ table.apps-table td.actions .btn { margin-right: 0; padding: 5px 8px; }
 /* L3 頁：一鍵安裝／卸載卡片的按鈕列與彈窗間距 */
 .install-actions { margin-top: 12px; flex-wrap: wrap; }
 .modal-body-inner { display: flex; flex-direction: column; gap: 12px; }
+
+/* 探測結果頁：最佳推薦配置 & 當前設定檢查 */
+.rec-notes { margin: 12px 0 0; padding-left: 18px; color: var(--muted); font-size: 12.5px; line-height: 1.7; }
+.rec-notes li { margin-bottom: 4px; }
+.rec-checks-title { margin-top: 14px; font-size: 12.5px; font-weight: 600; color: var(--text); }
+.rec-checks { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.rec-check { border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; font-size: 12.5px; line-height: 1.6; }
+.rec-check.ok { background: #0f2417; border-color: #1f5d2b; color: #9be7a8; }
+.rec-check.warn { background: #2b1f0e; border-color: #6b3d17; color: #f0c987; }
+.rec-actions { margin-top: 12px; display: flex; flex-wrap: wrap; gap: 8px; }

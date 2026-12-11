@@ -394,6 +394,19 @@ func TestApplyPreconditions(t *testing.T) {
 	}
 }
 
+func TestApplyStartsProxiFyreHidden(t *testing.T) {
+	h := newHarness(t)
+	if _, err := h.adapter.Apply(context.Background(), specWith("a")); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if !h.starter.cfgAt(0).HideWindow {
+		t.Fatalf("ProxiFyre must be started with HideWindow=true, got %+v", h.starter.cfgAt(0))
+	}
+	if err := h.adapter.Stop(context.Background()); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+}
+
 func TestApplyStartFailureRestoresOriginal(t *testing.T) {
 	h := newHarness(t)
 	const original = "{\"orig\":true}"

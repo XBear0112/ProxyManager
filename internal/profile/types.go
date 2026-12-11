@@ -117,6 +117,7 @@ type AppProfile struct {
 	ExtraEnv       map[string]string `json:"extra_env,omitempty"`
 	L3DirWhitelist []string          `json:"l3_dir_whitelist,omitempty"`
 	LastVerdict    string            `json:"last_verdict,omitempty"`
+	LastMechanism  string            `json:"last_mechanism,omitempty"`
 	UpdatedAt      time.Time         `json:"updated_at"`
 }
 

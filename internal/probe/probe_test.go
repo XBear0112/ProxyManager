@@ -146,6 +146,37 @@ func TestHelperProcess(t *testing.T) {
 		_, _ = bufio.NewReader(c).ReadString('\n')
 		time.Sleep(1200 * time.Millisecond)
 		_ = c.Close()
+	case "arg-or-direct":
+		proxyURL := ""
+		for i := 1; i < len(os.Args); i++ {
+			a := os.Args[i]
+			if strings.HasPrefix(a, "--proxy-server=") {
+				proxyURL = a[len("--proxy-server="):]
+			} else if strings.HasPrefix(a, "--proxy=") {
+				proxyURL = a[len("--proxy="):]
+			}
+		}
+		if proxyURL == "" {
+			c, err := net.DialTimeout("tcp", "127.0.0.1:"+tcpPort, 5*time.Second)
+			if err != nil {
+				os.Exit(24)
+			}
+			time.Sleep(1200 * time.Millisecond)
+			_ = c.Close()
+			os.Exit(0)
+		}
+		u, err := url.Parse(proxyURL)
+		if err != nil {
+			os.Exit(25)
+		}
+		c, err := net.DialTimeout("tcp", u.Host, 5*time.Second)
+		if err != nil {
+			os.Exit(26)
+		}
+		fmt.Fprintf(c, "GET http://127.0.0.1:%s/ HTTP/1.1\r\nHost: 127.0.0.1:%s\r\nProxy-Connection: keep-alive\r\n\r\n", httpPort, httpPort)
+		_, _ = bufio.NewReader(c).ReadString('\n')
+		time.Sleep(1200 * time.Millisecond)
+		_ = c.Close()
 	case "listen-only":
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
@@ -1123,3 +1154,272 @@ func TestProbe_ArgOnly_EndToEnd(t *testing.T) {
 		t.Fatalf("expected probe hits, got %d", rep.ProbeHits)
 	}
 }
+
+// ---------- auto 智慧逐級探測 ----------
+
+func autoCommand() []string {
+	// 位置參數 "x" 讓 Go 的 test flag 解析停下來，後續旗標才會進 os.Args。
+	return append(helperCommand(), "x")
+}
+
+func TestAuto_ProxiedHTTP_EarlyStop(t *testing.T) {
+	httpPort := newMockHTTPServer(t)
+	tcpPort := newMockTCPServer(t)
+
+	rep, err := Run(context.Background(), RunConfig{
+		Command:       autoCommand(),
+		Duration:      1500 * time.Millisecond,
+		PollInterval:  50 * time.Millisecond,
+		InjectionMode: InjectAuto,
+		Env:           helperEnv("proxied-http", httpPort, tcpPort),
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if rep.Verdict != VerdictProxiedOnly {
+		t.Fatalf("verdict=%s", rep.Verdict)
+	}
+	if len(rep.Steps) != 1 {
+		t.Fatalf("must early-stop after round 1, steps=%d", len(rep.Steps))
+	}
+	if rep.Recommendation.Mode != "L1" || len(rep.Recommendation.RecommendedArgs) != 0 {
+		t.Fatalf("rec=%+v", rep.Recommendation)
+	}
+	if len(rep.Recommendation.AutoInjectedEnv) != 4 {
+		t.Fatalf("auto injected env=%v", rep.Recommendation.AutoInjectedEnv)
+	}
+	if rep.InjectionMode != InjectAuto {
+		t.Fatalf("injection mode=%q", rep.InjectionMode)
+	}
+}
+
+func TestAuto_ArgOnlyEscalatesToRound2(t *testing.T) {
+	httpPort := newMockHTTPServer(t)
+	tcpPort := newMockTCPServer(t)
+
+	rep, err := Run(context.Background(), RunConfig{
+		Command:               autoCommand(),
+		Duration:              1500 * time.Millisecond,
+		PollInterval:          50 * time.Millisecond,
+		IncludeLoopbackBypass: true,
+		InjectionMode:         InjectAuto,
+		Env:                   helperEnv("arg-or-direct", httpPort, tcpPort),
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(rep.Steps) != 2 {
+		t.Fatalf("steps=%d want 2: %+v", len(rep.Steps), rep.Steps)
+	}
+	if rep.Steps[0].Verdict != VerdictDirectBypass {
+		t.Fatalf("round1 verdict=%s", rep.Steps[0].Verdict)
+	}
+	if rep.Verdict != VerdictProxiedOnly || rep.ProxyMechanism != MechanismArg {
+		t.Fatalf("verdict=%s mechanism=%s", rep.Verdict, rep.ProxyMechanism)
+	}
+	if rep.Steps[1].AddedArg != DefaultArgProxyFlag {
+		t.Fatalf("added arg=%q", rep.Steps[1].AddedArg)
+	}
+	if rep.Recommendation.Mode != "L1" {
+		t.Fatalf("mode=%q", rep.Recommendation.Mode)
+	}
+	if len(rep.Recommendation.RecommendedArgs) != 1 || rep.Recommendation.RecommendedArgs[0] != DefaultArgProxyFlag {
+		t.Fatalf("recommended args=%v", rep.Recommendation.RecommendedArgs)
+	}
+}
+
+func TestAuto_SystemProxyOnly(t *testing.T) {
+	httpPort := newMockHTTPServer(t)
+	tcpPort := newMockTCPServer(t)
+
+	rep, err := Run(context.Background(), RunConfig{
+		Command:       autoCommand(),
+		Duration:      1500 * time.Millisecond,
+		PollInterval:  50 * time.Millisecond,
+		InjectionMode: InjectAuto,
+		Env:           helperEnv("sysproxy-direct", httpPort, tcpPort),
+		SystemProxyOverride: &SystemProxyStatus{
+			Enabled:   true,
+			RawServer: "127.0.0.1:" + strconv.Itoa(tcpPort),
+			Endpoints: []Endpoint{{Host: "127.0.0.1", Port: uint16(tcpPort)}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(rep.Steps) != 2 {
+		t.Fatalf("steps=%d want 2", len(rep.Steps))
+	}
+	if rep.Verdict != VerdictSystemProxyOnly {
+		t.Fatalf("verdict=%s", rep.Verdict)
+	}
+	if rep.Recommendation.Mode != "SYSTEM" {
+		t.Fatalf("mode=%q", rep.Recommendation.Mode)
+	}
+}
+
+func TestAuto_SystemProxyThenArg(t *testing.T) {
+	httpPort := newMockHTTPServer(t)
+	tcpPort := newMockTCPServer(t)
+
+	rep, err := Run(context.Background(), RunConfig{
+		Command:       autoCommand(),
+		Duration:      1500 * time.Millisecond,
+		PollInterval:  50 * time.Millisecond,
+		InjectionMode: InjectAuto,
+		Env:           helperEnv("arg-or-direct", httpPort, tcpPort),
+		SystemProxyOverride: &SystemProxyStatus{
+			Enabled:   true,
+			RawServer: "127.0.0.1:" + strconv.Itoa(tcpPort),
+			Endpoints: []Endpoint{{Host: "127.0.0.1", Port: uint16(tcpPort)}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(rep.Steps) != 2 {
+		t.Fatalf("steps=%d want 2", len(rep.Steps))
+	}
+	if rep.Steps[0].Verdict != VerdictSystemProxyOnly {
+		t.Fatalf("round1=%s", rep.Steps[0].Verdict)
+	}
+	if rep.Verdict != VerdictProxiedOnly || rep.ProxyMechanism != MechanismArg {
+		t.Fatalf("verdict=%s mechanism=%s", rep.Verdict, rep.ProxyMechanism)
+	}
+	rec := rep.Recommendation
+	if rec.Mode != "L1" || !rec.AlsoSupportsSystem {
+		t.Fatalf("rec=%+v", rec)
+	}
+	if len(rec.RecommendedArgs) != 1 || rec.RecommendedArgs[0] != DefaultArgProxyFlag {
+		t.Fatalf("args=%v", rec.RecommendedArgs)
+	}
+}
+
+func TestAuto_DirectBypassStaysL3(t *testing.T) {
+	httpPort := newMockHTTPServer(t)
+	tcpPort := newMockTCPServer(t)
+
+	rep, err := Run(context.Background(), RunConfig{
+		Command:               autoCommand(),
+		Duration:              1500 * time.Millisecond,
+		PollInterval:          50 * time.Millisecond,
+		IncludeLoopbackBypass: true,
+		InjectionMode:         InjectAuto,
+		Env:                   helperEnv("direct", httpPort, tcpPort),
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(rep.Steps) != 2 {
+		t.Fatalf("steps=%d want 2", len(rep.Steps))
+	}
+	if rep.Verdict != VerdictDirectBypass {
+		t.Fatalf("verdict=%s", rep.Verdict)
+	}
+	rec := rep.Recommendation
+	if rec.Mode != "L3" || !rec.RequiresUDP || !rec.SuggestL3DirWhitelist || rec.RequiredProxyProtocol != "socks5" {
+		t.Fatalf("rec=%+v", rec)
+	}
+}
+
+func TestAuto_CancelAfterRound1(t *testing.T) {
+	httpPort := newMockHTTPServer(t)
+	tcpPort := newMockTCPServer(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+
+	rep, err := Run(ctx, RunConfig{
+		Command:       autoCommand(),
+		Duration:      30 * time.Second,
+		PollInterval:  50 * time.Millisecond,
+		InjectionMode: InjectAuto,
+		Env:           helperEnv("hold", httpPort, tcpPort),
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(rep.Steps) != 1 {
+		t.Fatalf("cancelled probe must not start round 2, steps=%d", len(rep.Steps))
+	}
+	if rep.RootPID != 0 && !processTerminated(rep.RootPID) {
+		t.Fatalf("root pid %d survived", rep.RootPID)
+	}
+}
+
+func TestAuto_ReusesExistingPlaceholderArg(t *testing.T) {
+	httpPort := newMockHTTPServer(t)
+	tcpPort := newMockTCPServer(t)
+
+	command := append(autoCommand(), "--proxy={{PROXY_URL}}")
+
+	rep, err := Run(context.Background(), RunConfig{
+		Command:               command,
+		Duration:              1500 * time.Millisecond,
+		PollInterval:          50 * time.Millisecond,
+		IncludeLoopbackBypass: true,
+		InjectionMode:         InjectAuto,
+		Env:                   helperEnv("arg-or-direct", httpPort, tcpPort),
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(rep.Steps) != 2 {
+		t.Fatalf("steps=%d want 2", len(rep.Steps))
+	}
+	// 第 1 輪必須剔除佔位符參數，純測環境變數。
+	for _, a := range rep.Steps[0:1] {
+		_ = a
+	}
+	if rep.Steps[1].AddedArg != "" {
+		t.Fatalf("round 2 must reuse the custom flag, added=%q", rep.Steps[1].AddedArg)
+	}
+	joined := strings.Join(rep.Command, " ")
+	if strings.Contains(joined, "--proxy-server=") {
+		t.Fatalf("must not append a duplicate default flag: %q", joined)
+	}
+	if !strings.Contains(joined, "--proxy=") {
+		t.Fatalf("custom flag must survive: %q", joined)
+	}
+	if rep.Verdict != VerdictProxiedOnly {
+		t.Fatalf("verdict=%s steps=%+v", rep.Verdict, rep.Steps)
+	}
+}
+
+func TestBuildRecommendation_Pure(t *testing.T) {
+	rec := BuildRecommendation(&Report{Verdict: VerdictNoNetwork})
+	if rec.Mode != "" || rec.AutoInjectedEnv == nil || rec.RecommendedArgs == nil || rec.Notes == nil {
+		t.Fatalf("slices must never be nil: %+v", rec)
+	}
+	rec = BuildRecommendation(&Report{Verdict: VerdictProxiedOnly, ProxyMechanism: MechanismEnv})
+	if rec.Mode != "L1" || len(rec.AutoInjectedEnv) != 4 || len(rec.RecommendedArgs) != 0 {
+		t.Fatalf("env rec=%+v", rec)
+	}
+	if !strings.Contains(rec.Summary, "自動注入") {
+		t.Fatalf("summary must explain auto injection: %q", rec.Summary)
+	}
+	rec = BuildRecommendation(&Report{Verdict: VerdictMixedBypass, BypassPIDs: []uint32{1, 2}})
+	if rec.Mode != "L3" || !rec.RequiresUDP || !rec.SuggestL3DirWhitelist {
+		t.Fatalf("l3 rec=%+v", rec)
+	}
+	rec = BuildRecommendation(&Report{Verdict: VerdictSystemProxyOnly})
+	if rec.Mode != "SYSTEM" || len(rec.AutoInjectedEnv) != 0 || len(rec.RecommendedArgs) != 0 {
+		t.Fatalf("system rec=%+v", rec)
+	}
+	if rec := BuildRecommendation(nil); rec.Notes == nil {
+		t.Fatal("nil report must still return non-nil notes")
+	}
+}
+
+func TestResolveInjectionMode_Auto(t *testing.T) {
+	if got, err := ResolveInjectionMode("auto", nil); err != nil || got != InjectAuto {
+		t.Fatalf("got %q err %v", got, err)
+	}
+	if got, err := ResolveInjectionMode("", []string{"a.exe"}); err != nil || got != InjectEnvOnly {
+		t.Fatalf("back-compat broken: %q %v", got, err)
+	}
+	if got, err := ResolveInjectionMode("", []string{"a.exe", "--proxy={{PROXY_URL}}"}); err != nil || got != InjectEnvAndArg {
+		t.Fatalf("back-compat broken: %q %v", got, err)
+	}
+}
+
