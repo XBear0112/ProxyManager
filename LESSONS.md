@@ -45,3 +45,30 @@
 - **修复**：`internal/jobrunner/jobrunner_test.go:110-125` 与 `internal/probe/probe_test.go:210-229` 为 `OpenProcess` 补上 `SYNCHRONIZE` 并使用有界轮询；删除仓库内字面 `%TEMP%` 目录，统一改用 `$env:TEMP`。
 - **预防**：Windows 句柄等待一律显式附带 `SYNCHRONIZE`；PowerShell 临时输出路径一律使用 `$env:TEMP`，审查结束时用 `Get-ChildItem -Recurse -File -Filter '*.exe'` 核对无被 `.gitignore` 遮蔽的二进制残留。
 - **影响范围**：`internal/jobrunner`、`internal/probe`、`cmd/l1probe`、Windows 进程生命周期测试与构建卫生
+
+### [2026-12-10] L3 狀態發布與設定檔備份還原的競態與清理順序
+
+- **状态**：已闭环
+- **现象**：(1) `ProxiFyreAdapter` 背景 watcher 偵測子進程意外退出時，若先將 `running` 置為 `false` 再呼叫 `RestoreBackup`，`go test -count=50 ./internal/l3` 偶發觀測到「已停止但 `app-config.json` 尚未還原」；(2) 熱更新 `Apply` 把「讀取 `a.running`」與 `detach()` 拆成兩次鎖獲取，若 watcher 搶先完成還原並刪除 `.state.json`，`Apply` 仍走熱更新分支會在無備份下覆寫使用者原始設定；(3) `RestoreBackup` 若先刪 `.bak` 再刪 `.state.json`，中途中斷會留下指向缺失 `.bak` 的壞狀態檔。
+- **根因**：對外可見的「已停止／設定已還原」狀態不變量與磁碟副作用未原子化——狀態先翻轉再做磁碟還原、Check-Then-Act 橫跨兩次臨界區、以及備份清理順序先刪資料檔再刪狀態指標，必然在併發排程或中斷時暴露髒狀態。
+- **修复**：`internal/l3/proxifyre.go:211-228`、`248-262` 新增單一臨界區原子方法 `detachIfRunning()` 合併判斷與 detach；`internal/l3/proxifyre.go:369-391` 在持鎖下先關閉句柄並完成 `RestoreBackup` 後才發布 `a.running = false`；`internal/l3/backup.go:92-106`、`141-146` 修正為設定寫回後先刪 `.state.json` 再刪 `.bak`，並在 `BeginBackup` 失敗時清理孤立 `.bak`。
+- **预防**：狀態轉換伴隨檔案還原或外部資源釋放時，一律先完成清理再對外發布「已停止」狀態，條件判斷與切換須在同一臨界區；備份還原嚴格遵守「還原主檔 → 刪狀態標記 → 刪備份檔」順序。自動化防線：`internal/l3/l3_test.go`（`TestUnexpectedExitRestoresBackup`、`TestConcurrentHotUpdateAndCrashKeepsOriginal`、`TestBackupLifecycle`）搭配 `go test -count=50 ./internal/l3`。
+- **影响范围**：`internal/l3`、L3 配置備份還原、併發狀態機測試
+
+### [2026-12-11] 併發互斥測試缺同步屏障導致自鎖掛起
+
+- **状态**：已闭环
+- **现象**：`TestInstallL3ConcurrentBusyProtection` 在背景 goroutine 啟動阻塞中的 `InstallL3` 後，主測試 goroutine 未等背景 goroutine 進入臨界區就直接迴圈呼叫 `InstallL3`，搶先取得鎖並自我阻塞在 `<-block`，導致 `close(block)` 永不執行、`go test` 掛起到超時。
+- **根因**：依賴排程運氣或忙等輪詢代替顯式同步屏障（channel handshake），且在主 goroutine 直接呼叫會阻塞同一 channel 的被測方法，必然在搶先調度下構成自鎖。
+- **修复**：`internal/app/service_test.go` 為 `fakeInstaller` 新增 `entered chan struct{}` + `enterOnce sync.Once`，在 `<-block` 之前先 `close(entered)`；`TestInstallL3ConcurrentBusyProtection` 與 `TestGetL3InstallStateForwardsBusy` 一律先 `<-entered` 再斷言 `ErrInstallBusy` 與 `Busy == true`，最後 `close(block)`。
+- **预防**：凡測試併發互斥／忙碌保護，假物件必須提供 `entered` channel 同步點（在阻塞點前關閉），主測試先等 `<-entered` 再發起第二個呼叫；所有 `go test` 命令加上有界 `-timeout 30s`（或 `60s`）避免無界掛起。自動化防線：`go test -timeout 30s -count=5 ./internal/app`。
+- **影响范围**：`internal/app`、`internal/l3`、Go 併發接縫測試
+
+### [2026-12-11] Windows Driver Store（`pnputil`）驅動卸載盲區、全形冒號位元組切片與輪詢重繪跳頂
+
+- **状态**：已闭环
+- **现象**：(1) 實機執行一鍵卸載僅移除了 ProxiFyre 本體，介面仍顯示「NDISAPI 驅動已安裝未運行」；(2) 解析 `pnputil /enum-drivers` 中文輸出時若對 `strings.IndexAny(line, ":：")` 直接做 `line[idx+1:]`，因全形「：」佔 3 位元組而切壞 UTF-8 導致解析不到 `oemXX.inf`；(3) L3 引擎頁面下滑後每 10 秒自動跳回頂部。
+- **根因**：(1) `ProxiFyre-*-setup.exe` 將 NDIS LWF 驅動直接裝進 Windows Driver Store（`ndisrd_lwf.inf` → `oemXX.inf`）而非 `HKLM\...\Uninstall` 獨立套件，且 `defaultDriverStatus()` 把無服務註冊的殘留 `ndisrd.sys` 檔案誤判為已安裝；(2) Go `strings.IndexAny` 回傳位元組索引，步進量必須對應命中字元的 UTF-8 寬度而非寫死 `+1`；(3) `refreshSessions()` 在資料未變時無條件呼叫 `render()`，`clear(root)` 重建 `.main` 直接將 `scrollTop` 歸零。
+- **修复**：`internal/l3/preflight_windows.go:50-55` 改為僅依 SCM 服務／註冊表鍵判為已安裝、殘留 `ndisrd.sys` 改報未安裝；`internal/l3/installer.go:205-256,661-715` 新增語系無關 `parsePnputilNdisrdDrivers`（依 `len("：")` 正確步進）與單次 UAC `sc.exe stop/delete ndisrd` → `pnputil /delete-driver oemXX.inf /uninstall /force` → 刪除殘留 `ndisrd.sys`；`frontend/src/main.ts:132-150,1611-1647` 加入狀態比對跳過無謂重繪與同分頁 `scrollTop` 保存還原。
+- **预防**：Windows 驅動安裝／卸載需同時考量 `Uninstall` 登錄檔、SCM 服務與 `pnputil` Driver Store 三層；對包含非 ASCII 符號呼叫 `strings.IndexAny` 必須用 `utf8.DecodeRuneInString` 或實際 `len(sep)` 切片並以全形字元寫測試；任何定時輪詢重繪須先比對狀態並保留容器捲動位置。自動化防線：`internal/l3/installer_test.go`（`TestParsePnputilNdisrdDrivers`、`TestInspectAndUninstallDriverStoreOnly`、`TestUninstallProxiFyrePlusDriverStoreOrder`）。
+- **影响范围**：`internal/l3`、`frontend/src/main.ts`、Windows 驅動卸載、UTF-8 解析、前端捲動體驗

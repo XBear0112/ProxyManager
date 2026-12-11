@@ -22,8 +22,28 @@ export function GetAppInfo() {
   return window['go']['app']['Service']['GetAppInfo']();
 }
 
+export function GetL3InstallState() {
+  return window['go']['app']['Service']['GetL3InstallState']();
+}
+
+export function GetL3Preflight() {
+  return window['go']['app']['Service']['GetL3Preflight']();
+}
+
+export function GetL3Settings() {
+  return window['go']['app']['Service']['GetL3Settings']();
+}
+
+export function GetL3Status() {
+  return window['go']['app']['Service']['GetL3Status']();
+}
+
 export function GetSystemProxy() {
   return window['go']['app']['Service']['GetSystemProxy']();
+}
+
+export function InstallL3(arg1) {
+  return window['go']['app']['Service']['InstallL3'](arg1);
 }
 
 export function LaunchApp(arg1) {
@@ -50,8 +70,20 @@ export function PickExecutable() {
   return window['go']['app']['Service']['PickExecutable']();
 }
 
+export function PickInstallerFile() {
+  return window['go']['app']['Service']['PickInstallerFile']();
+}
+
+export function RecoverL3Backup() {
+  return window['go']['app']['Service']['RecoverL3Backup']();
+}
+
 export function RequestQuit() {
   return window['go']['app']['Service']['RequestQuit']();
+}
+
+export function RestartAsAdmin(arg1) {
+  return window['go']['app']['Service']['RestartAsAdmin'](arg1);
 }
 
 export function RunBypassProbe(arg1) {
@@ -62,6 +94,10 @@ export function SaveApp(arg1) {
   return window['go']['app']['Service']['SaveApp'](arg1);
 }
 
+export function SaveL3Settings(arg1) {
+  return window['go']['app']['Service']['SaveL3Settings'](arg1);
+}
+
 export function SaveProxy(arg1) {
   return window['go']['app']['Service']['SaveProxy'](arg1);
 }
@@ -70,8 +106,16 @@ export function Shutdown(arg1) {
   return window['go']['app']['Service']['Shutdown'](arg1);
 }
 
+export function StartL3Rule(arg1) {
+  return window['go']['app']['Service']['StartL3Rule'](arg1);
+}
+
 export function Startup(arg1) {
   return window['go']['app']['Service']['Startup'](arg1);
+}
+
+export function StopAllL3() {
+  return window['go']['app']['Service']['StopAllL3']();
 }
 
 export function StopSession(arg1) {
@@ -80,4 +124,8 @@ export function StopSession(arg1) {
 
 export function TestProxySOCKS5(arg1) {
   return window['go']['app']['Service']['TestProxySOCKS5'](arg1);
+}
+
+export function UninstallL3(arg1) {
+  return window['go']['app']['Service']['UninstallL3'](arg1);
 }

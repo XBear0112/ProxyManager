@@ -4,6 +4,7 @@ export namespace app {
 	    version: string;
 	    data_path: string;
 	    platform: string;
+	    initial_view?: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new AppInfo(source);
@@ -14,7 +15,62 @@ export namespace app {
 	        this.version = source["version"];
 	        this.data_path = source["data_path"];
 	        this.platform = source["platform"];
+	        this.initial_view = source["initial_view"];
 	    }
+	}
+	export class L3InstallRequest {
+	    source: string;
+	    local_path: string;
+	    proxy_id: string;
+	    auto_elevate: boolean;
+	
+	    static createFrom(source: any = {}) {
+	        return new L3InstallRequest(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.source = source["source"];
+	        this.local_path = source["local_path"];
+	        this.proxy_id = source["proxy_id"];
+	        this.auto_elevate = source["auto_elevate"];
+	    }
+	}
+	export class L3InstallResponse {
+	    result?: l3.InstallResult;
+	    auto_detected_path?: string;
+	    restarting_as_admin: boolean;
+	    elevate_error?: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new L3InstallResponse(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.result = this.convertValues(source["result"], l3.InstallResult);
+	        this.auto_detected_path = source["auto_detected_path"];
+	        this.restarting_as_admin = source["restarting_as_admin"];
+	        this.elevate_error = source["elevate_error"];
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
 	}
 	export class ProbeRequest {
 	    app_id: string;
@@ -45,9 +101,12 @@ export namespace app {
 	    app_id: string;
 	    app_name: string;
 	    exe_path: string;
+	    mode: string;
 	    proxy_name: string;
 	    proxy_display: string;
 	    root_pid: number;
+	    l3_pid?: number;
+	    rule_only?: boolean;
 	    // Go type: time
 	    started_at: any;
 	    // Go type: time
@@ -64,9 +123,12 @@ export namespace app {
 	        this.app_id = source["app_id"];
 	        this.app_name = source["app_name"];
 	        this.exe_path = source["exe_path"];
+	        this.mode = source["mode"];
 	        this.proxy_name = source["proxy_name"];
 	        this.proxy_display = source["proxy_display"];
 	        this.root_pid = source["root_pid"];
+	        this.l3_pid = source["l3_pid"];
+	        this.rule_only = source["rule_only"];
 	        this.started_at = this.convertValues(source["started_at"], null);
 	        this.exited_at = this.convertValues(source["exited_at"], null);
 	        this.running = source["running"];
@@ -89,6 +151,178 @@ export namespace app {
 		    }
 		    return a;
 		}
+	}
+
+}
+
+export namespace l3 {
+	
+	export class ActiveRuleSummary {
+	    app_id: string;
+	    app_name: string;
+	    app_names: string[];
+	    proxy_display: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new ActiveRuleSummary(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.app_id = source["app_id"];
+	        this.app_name = source["app_name"];
+	        this.app_names = source["app_names"];
+	        this.proxy_display = source["proxy_display"];
+	    }
+	}
+	export class InstallResult {
+	    version?: string;
+	    installer_path?: string;
+	    sha256?: string;
+	    exit_code: number;
+	    elevated_needed: boolean;
+	    detail?: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new InstallResult(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.version = source["version"];
+	        this.installer_path = source["installer_path"];
+	        this.sha256 = source["sha256"];
+	        this.exit_code = source["exit_code"];
+	        this.elevated_needed = source["elevated_needed"];
+	        this.detail = source["detail"];
+	    }
+	}
+	export class InstallState {
+	    is_admin: boolean;
+	    proxifyre_installed: boolean;
+	    proxifyre_version?: string;
+	    driver_installed: boolean;
+	    driver_package_present: boolean;
+	    driver_version?: string;
+	    driver_store_infs?: string[];
+	    can_uninstall: boolean;
+	    busy: boolean;
+	
+	    static createFrom(source: any = {}) {
+	        return new InstallState(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.is_admin = source["is_admin"];
+	        this.proxifyre_installed = source["proxifyre_installed"];
+	        this.proxifyre_version = source["proxifyre_version"];
+	        this.driver_installed = source["driver_installed"];
+	        this.driver_package_present = source["driver_package_present"];
+	        this.driver_version = source["driver_version"];
+	        this.driver_store_infs = source["driver_store_infs"];
+	        this.can_uninstall = source["can_uninstall"];
+	        this.busy = source["busy"];
+	    }
+	}
+	export class PreflightReport {
+	    backend: string;
+	    is_admin: boolean;
+	    exe_path: string;
+	    exe_found: boolean;
+	    driver_installed: boolean;
+	    driver_running: boolean;
+	    driver_detail: string;
+	    service_conflict: boolean;
+	    config_path: string;
+	    has_orphan_backup: boolean;
+	    ready: boolean;
+	    issues: string[];
+	
+	    static createFrom(source: any = {}) {
+	        return new PreflightReport(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.backend = source["backend"];
+	        this.is_admin = source["is_admin"];
+	        this.exe_path = source["exe_path"];
+	        this.exe_found = source["exe_found"];
+	        this.driver_installed = source["driver_installed"];
+	        this.driver_running = source["driver_running"];
+	        this.driver_detail = source["driver_detail"];
+	        this.service_conflict = source["service_conflict"];
+	        this.config_path = source["config_path"];
+	        this.has_orphan_backup = source["has_orphan_backup"];
+	        this.ready = source["ready"];
+	        this.issues = source["issues"];
+	    }
+	}
+	export class Status {
+	    backend: string;
+	    running: boolean;
+	    pid: number;
+	    exe_path: string;
+	    config_path: string;
+	    backup_active: boolean;
+	    active_rules: ActiveRuleSummary[];
+	    // Go type: time
+	    started_at?: any;
+	    last_error?: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new Status(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.backend = source["backend"];
+	        this.running = source["running"];
+	        this.pid = source["pid"];
+	        this.exe_path = source["exe_path"];
+	        this.config_path = source["config_path"];
+	        this.backup_active = source["backup_active"];
+	        this.active_rules = this.convertValues(source["active_rules"], ActiveRuleSummary);
+	        this.started_at = this.convertValues(source["started_at"], null);
+	        this.last_error = source["last_error"];
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
+	export class UninstallResult {
+	    proxifyre_removed: boolean;
+	    driver_removed: boolean;
+	    service_stopped: boolean;
+	    detail?: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new UninstallResult(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.proxifyre_removed = source["proxifyre_removed"];
+	        this.driver_removed = source["driver_removed"];
+	        this.service_stopped = source["service_stopped"];
+	        this.detail = source["detail"];
+	    }
 	}
 
 }
@@ -335,6 +569,24 @@ export namespace profile {
 		    }
 		    return a;
 		}
+	}
+	export class L3Settings {
+	    backend?: string;
+	    proxifyre_path?: string;
+	    bypass_lan?: boolean;
+	    log_level?: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new L3Settings(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.backend = source["backend"];
+	        this.proxifyre_path = source["proxifyre_path"];
+	        this.bypass_lan = source["bypass_lan"];
+	        this.log_level = source["log_level"];
+	    }
 	}
 	export class ProbeHistoryEntry {
 	    id: string;

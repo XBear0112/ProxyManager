@@ -10,13 +10,14 @@ import (
 	"time"
 
 	"proxymanager/internal/jobrunner"
+	"proxymanager/internal/l3"
 	"proxymanager/internal/nettable"
 	"proxymanager/internal/probe"
 	"proxymanager/internal/socksprobe"
 )
 
 // Version 是本應用的版本字串。
-const Version = "0.1.0-m2"
+const Version = "1.0.0-m3"
 
 // ProcessHandle 是服務層對「一個受 Job Object 管控的行程」的最小相依。
 // *jobrunner.Runner 天然滿足此介面，無需修改 jobrunner。
@@ -40,18 +41,45 @@ type Options struct {
 	Clock func() time.Time
 	// SystemProxyReader 預設為 probe.ReadSystemProxy（唯讀查詢註冊表）。
 	SystemProxyReader func() probe.SystemProxyStatus
+	// L3Backend 為選填；未注入時 NewService 會建立預設的 *l3.ProxiFyreAdapter。
+	L3Backend l3.Backend
 	// Quitter 為選填；供 RequestQuit 觸發真正的退出流程（關托盤、關視窗、終止會話）。
 	Quitter func(ctx context.Context)
+	// L3Installer 為選填；零值時建立預設的 *l3.ProxiFyreInstaller。
+	L3Installer l3.Installer
+	// InstallerPicker 為選填；供 PickInstallerFile 選取 .exe / .msi。
+	InstallerPicker func(ctx context.Context) (string, error)
+	// RelaunchElevated 為選填；零值時使用 os.Executable() + l3.LaunchElevatedNoWait。
+	RelaunchElevated func(args []string) error
+	// InitialView 由 main.go 傳入 --view 值（例如 "l3"）。
+	InitialView string
 }
 
 // AppInfo 是應用資訊 DTO。
 type AppInfo struct {
-	Version  string `json:"version"`
-	DataPath string `json:"data_path"`
-	Platform string `json:"platform"`
+	Version     string `json:"version"`
+	DataPath    string `json:"data_path"`
+	Platform    string `json:"platform"`
+	InitialView string `json:"initial_view,omitempty"`
 }
 
-// RunningSession 是一個 L1 會話的對外唯讀快照。
+// L3InstallRequest 是一次 L3 一鍵安裝請求。
+type L3InstallRequest struct {
+	Source      string `json:"source"`       // "github" | "local"
+	LocalPath   string `json:"local_path"`
+	ProxyID     string `json:"proxy_id"`     // 選填：下載 GitHub Release 時使用的已儲存代理節點 ID
+	AutoElevate bool   `json:"auto_elevate"` // 安裝完成且目前非管理員時是否主動提權重啟
+}
+
+// L3InstallResponse 是安裝結果；安裝成功但提權失敗時 ElevateError 非空。
+type L3InstallResponse struct {
+	Result            *l3.InstallResult `json:"result"`
+	AutoDetectedPath  string            `json:"auto_detected_path,omitempty"`
+	RestartingAsAdmin bool              `json:"restarting_as_admin"`
+	ElevateError      string            `json:"elevate_error,omitempty"`
+}
+
+// RunningSession 是一個會話的對外唯讀快照（L1 / SYSTEM / L3）。
 //
 // ProxyDisplay 僅含 protocol/host/port，絕不含帳密原文。
 type RunningSession struct {
@@ -59,9 +87,12 @@ type RunningSession struct {
 	AppID        string     `json:"app_id"`
 	AppName      string     `json:"app_name"`
 	ExePath      string     `json:"exe_path"`
+	Mode         string     `json:"mode"`
 	ProxyName    string     `json:"proxy_name"`
 	ProxyDisplay string     `json:"proxy_display"`
 	RootPID      uint32     `json:"root_pid"`
+	L3PID        uint32     `json:"l3_pid,omitempty"`
+	RuleOnly     bool       `json:"rule_only,omitempty"`
 	StartedAt    time.Time  `json:"started_at"`
 	ExitedAt     *time.Time `json:"exited_at,omitempty"`
 	Running      bool       `json:"running"`

@@ -34,6 +34,7 @@ func emptyData() DataFile {
 		Proxies:       []ProxyProfile{},
 		Apps:          []AppProfile{},
 		History:       []ProbeHistoryEntry{},
+		L3:            L3Settings{Backend: L3BackendProxiFyre, LogLevel: DefaultL3LogLevel},
 	}
 }
 
@@ -112,6 +113,31 @@ func validateLoaded(d *DataFile) error {
 			return fmt.Errorf("history[%d]: %w", i, err)
 		}
 		d.History[i] = h
+	}
+	// L3 設定同樣必須通過與寫入路徑相同的不變量；
+	// 既有不含 "l3" 欄位的 v1 檔案會在此被補上預設值（向下相容）。
+	if err := validateL3Settings(&d.L3); err != nil {
+		return fmt.Errorf("l3: %w", err)
+	}
+	return nil
+}
+
+// validateL3Settings 正規化（去除前後空白、補預設值）並檢查 L3 設定不變量。
+func validateL3Settings(l *L3Settings) error {
+	l.Backend = strings.TrimSpace(l.Backend)
+	l.ProxiFyrePath = strings.TrimSpace(l.ProxiFyrePath)
+	l.LogLevel = strings.TrimSpace(l.LogLevel)
+	if l.Backend == "" {
+		l.Backend = L3BackendProxiFyre
+	}
+	if l.Backend != L3BackendProxiFyre {
+		return fmt.Errorf("profile: unsupported L3 backend %q", l.Backend)
+	}
+	if l.LogLevel == "" {
+		l.LogLevel = DefaultL3LogLevel
+	}
+	if !IsValidL3LogLevel(l.LogLevel) {
+		return fmt.Errorf("profile: unsupported L3 log level %q", l.LogLevel)
 	}
 	return nil
 }
@@ -409,4 +435,22 @@ func (s *Store) ListHistory(appID string) []ProbeHistoryEntry {
 		return out[i].Timestamp.After(out[j].Timestamp)
 	})
 	return out
+}
+
+// GetL3Settings 回傳 L3 設定的深拷貝。
+func (s *Store) GetL3Settings() L3Settings {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return cloneL3Settings(s.data.L3)
+}
+
+// SaveL3Settings 驗證後原子寫盤儲存 L3 設定。
+func (s *Store) SaveL3Settings(cfg L3Settings) error {
+	if err := validateL3Settings(&cfg); err != nil {
+		return err
+	}
+	return s.mutate(func(d *DataFile) error {
+		d.L3 = cloneL3Settings(cfg)
+		return nil
+	})
 }

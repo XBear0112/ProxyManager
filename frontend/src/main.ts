@@ -1,9 +1,9 @@
 import "./style.css";
 import * as Service from "../wailsjs/go/app/Service";
-import { app, probe, profile, socksprobe } from "../wailsjs/go/models";
+import { app, l3, probe, profile, socksprobe } from "../wailsjs/go/models";
 import { clear, confirmDialog, el, errText, field, fmtTime, input, openModal, select, table, textarea, toast } from "./dom";
 
-type View = "apps" | "proxies" | "probe" | "sessions";
+type View = "apps" | "proxies" | "l3" | "probe" | "sessions";
 
 const state = {
   view: "apps" as View,
@@ -16,6 +16,15 @@ const state = {
   probeRunning: false,
   report: null as probe.Report | null,
   sysProxy: null as probe.SystemProxyStatus | null,
+  l3Settings: null as profile.L3Settings | null,
+  l3Preflight: null as l3.PreflightReport | null,
+  l3Status: null as l3.Status | null,
+  l3Install: null as l3.InstallState | null,
+  // l3OpBusy 是前端操作鎖；實際禁用條件與後端回報的 l3Install.busy 取聯集，避免重複連點。
+  l3OpBusy: false,
+  // L3 form mirrors l3Settings but is never overwritten while dirty, so a
+  // background poll can never clobber unsaved user input.
+  l3Form: { path: "", bypassLan: true, logLevel: "Error", dirty: false },
   // The probe form lives in state so re-rendering (view switch, probe start,
   // background poll) never resets what the user already typed.
   probeForm: { appId: "", cmd: "", dur: "3", poll: "50", loopback: false, injectionMode: "env_only", extraArgs: "" },
@@ -23,10 +32,13 @@ const state = {
 
 const root = document.getElementById("app") as HTMLElement;
 let pollTimer = 0;
+// lastRenderedView 記錄上次整頁渲染的分頁，用來判斷 render() 是否為同分頁重繪。
+let lastRenderedView: View | null = null;
 
 const NAV: Array<[View, string]> = [
   ["apps", "軟體清單"],
   ["proxies", "代理節點"],
+  ["l3", "L3 引擎"],
   ["probe", "繞過探測"],
   ["sessions", "運行會話"],
 ];
@@ -74,19 +86,38 @@ function verdictTag(v: string): HTMLElement {
   return el("span", { class: "tag " + verdictClass(v) }, v || "-");
 }
 
+// syncL3Form copies persisted L3 settings into the editable form, but only
+// when the user has no unsaved edits (dirty === false).
+function syncL3Form(): void {
+  if (state.l3Form.dirty) return;
+  const s = state.l3Settings;
+  state.l3Form.path = s?.proxifyre_path ?? "";
+  state.l3Form.bypassLan = s?.bypass_lan == null ? true : s.bypass_lan;
+  state.l3Form.logLevel = s?.log_level ?? "Error";
+}
+
 async function refreshAll(): Promise<void> {
-  const [info, apps, proxies, sessions, sysProxy] = await Promise.all([
+  const [info, apps, proxies, sessions, sysProxy, l3Settings, l3Preflight, l3Status, l3Install] = await Promise.all([
     Service.GetAppInfo(),
     Service.ListApps(),
     Service.ListProxies(),
     Service.ListSessions(),
     Service.GetSystemProxy(),
+    Service.GetL3Settings(),
+    Service.GetL3Preflight(),
+    Service.GetL3Status(),
+    Service.GetL3InstallState(),
   ]);
   state.info = info;
   state.apps = apps;
   state.proxies = proxies;
   state.sessions = sessions;
   state.sysProxy = sysProxy;
+  state.l3Settings = l3Settings;
+  state.l3Preflight = l3Preflight;
+  state.l3Status = l3Status;
+  state.l3Install = l3Install;
+  syncL3Form();
 }
 
 // Read-only re-read of the Windows system proxy; never writes the registry.
@@ -100,10 +131,18 @@ async function refreshSysProxy(): Promise<void> {
 
 async function refreshSessions(): Promise<void> {
   try {
-    state.sessions = await Service.ListSessions();
-    // Only the sessions page shows session rows; other views just need the
-    // nav badge refreshed, so never re-render (and reset) the apps page.
+    const prevSessions = JSON.stringify(state.sessions);
+    const prevStatus = JSON.stringify(state.l3Status);
+    const [sessions, l3Status] = await Promise.all([Service.ListSessions(), Service.GetL3Status()]);
+    // 背景輪詢在資料毫無變化時直接跳過：整頁重繪會清空 DOM、搶走焦點並把捲動位置帶回頂部。
+    if (prevSessions === JSON.stringify(sessions) && prevStatus === JSON.stringify(l3Status)) return;
+    state.sessions = sessions;
+    state.l3Status = l3Status;
+    // Only the sessions page shows session rows; the L3 page may re-render only
+    // while its form is pristine. Other views just need the nav badge refreshed,
+    // so never re-render (and reset) the apps page.
     if (state.view === "sessions") render();
+    else if (state.view === "l3" && !state.l3Form.dirty) render();
     else renderNav();
   } catch (e) {
     toast("讀取會話失敗：" + errText(e), "err");
@@ -140,6 +179,14 @@ function renderNav(): void {
     if (key === "sessions") {
       btn.append(el("span", { class: "badge" + (active ? "" : " zero") }, String(active)));
     }
+    if (key === "l3") {
+      if (state.l3Status?.running) {
+        const n = (state.l3Status.active_rules ?? []).length;
+        btn.append(el("span", { class: "badge l3-on" }, n > 0 ? String(n) : "ON"));
+      } else if (state.l3Preflight?.has_orphan_backup) {
+        btn.append(el("span", { class: "badge warn" }, "!"));
+      }
+    }
     btn.addEventListener("click", () => {
       state.view = key;
       void onViewChanged();
@@ -150,6 +197,21 @@ function renderNav(): void {
 
 async function onViewChanged(): Promise<void> {
   if (state.view === "probe") await refreshHistory();
+  // 切到 L3 頁時即時重讀前置檢查與後端狀態，避免顯示上一輪的過期診斷。
+  if (state.view === "l3") {
+    try {
+      const [preflight, status, installState] = await Promise.all([
+        Service.GetL3Preflight(),
+        Service.GetL3Status(),
+        Service.GetL3InstallState(),
+      ]);
+      state.l3Preflight = preflight;
+      state.l3Status = status;
+      state.l3Install = installState;
+    } catch (e) {
+      toast("讀取 L3 狀態失敗：" + errText(e), "err");
+    }
+  }
   render();
 }
 
@@ -210,12 +272,13 @@ function openAppModal(existing: profile.AppProfile | null): void {
     [
       ["L1", "L1（免管理員，參數＋環境變數）"],
       ["SYSTEM", "原生啟動（跟隨 Windows 系統代理）"],
-      ["L3", "L3（將於 M3 啟用）"],
+      ["L3", "L3（ProxiFyre 封包轉發 TCP+UDP，需管理員與 SOCKS5）"],
     ],
     existing?.mode ?? "L1",
   );
   const noProxy = input("text", existing?.no_proxy ?? "", "localhost,127.0.0.1");
   const extraEnv = textarea(envToText(existing?.extra_env), "KEY=VALUE，每行一組");
+  const l3Dirs = textarea((existing?.l3_dir_whitelist ?? []).join("\n"), "例如：C:\\Games\\MyGame（每行一個目錄）");
 
   const body = el(
     "div",
@@ -232,8 +295,9 @@ function openAppModal(existing: profile.AppProfile | null): void {
     field(
       "運行模式",
       modeSel,
-      "L1 強制透過所選代理節點獨立運作；原生啟動無需在 ProxyManager 綁定節點，將直接跟隨 Windows 系統代理（系統代理開啟就走系統代理，關閉就直連）；L3 將於 M3 啟用。",
+      "L1 強制透過所選代理節點獨立運作；原生啟動無需在 ProxyManager 綁定節點，將直接跟隨 Windows 系統代理（系統代理開啟就走系統代理，關閉就直連）；L3 透過 ProxiFyre 封包轉發 TCP+UDP，需管理員權限與支援 UDP Associate 的 SOCKS5 節點。",
     ),
+    field("L3 目錄白名單", l3Dirs, "僅 L3 模式生效；進程名＋目錄白名單雙匹配，可涵蓋遊戲啟動器拉起的同目錄子程式。"),
     field("NO_PROXY", noProxy),
     field("額外環境變數", extraEnv, "KEY=VALUE，每行一組"),
   );
@@ -254,7 +318,7 @@ function openAppModal(existing: profile.AppProfile | null): void {
       mode: modeSel.value,
       no_proxy: noProxy.value.trim(),
       extra_env: parseEnv(extraEnv.value),
-      l3_dir_whitelist: existing?.l3_dir_whitelist ?? [],
+      l3_dir_whitelist: l3Dirs.value.split("\n").map((s) => s.trim()).filter((s) => s.length > 0),
       last_verdict: existing?.last_verdict ?? "",
     });
     try {
@@ -312,7 +376,7 @@ function recommendedMode(verdict: string): { mode: string; label: string } | nul
 function renderApps(host: HTMLElement): void {
   const add = el("button", { class: "btn primary" }, "＋ 新增軟體");
   add.addEventListener("click", () => openAppModal(null));
-  host.append(pageHead("軟體清單", "管理要套用代理的軟體，並一鍵以 L1 免管理員模式啟動。", add));
+  host.append(pageHead("軟體清單", "管理要套用代理的軟體，支援 L1 免管理員、原生系統代理與 L3 封包轉發啟動。", add));
 
   const { root: t, body } = table(["軟體", "模式", "代理節點", "上次判決", "操作"], "apps-table");
   if (state.apps.length === 0) {
@@ -322,22 +386,42 @@ function renderApps(host: HTMLElement): void {
     const proxy = state.proxies.find((p) => p.id === a.proxy_id);
     const isSystem = a.mode === "SYSTEM";
     const isL3 = a.mode === "L3";
-    const launch = el("button", { class: "btn primary" }, isSystem ? "原生啟動" : isL3 ? "L3（M3）" : "L1 啟動");
-    if (isL3) launch.disabled = true;
+    const launch = el("button", { class: "btn primary" }, isSystem ? "原生啟動" : isL3 ? "L3 啟動" : "L1 啟動");
+    const ruleBtn = isL3
+      ? el("button", { class: "btn", title: "只套用 L3 轉發規則、不由本工具啟動軟體；適合已啟動或由外部啟動器拉起的遊戲／軟體" }, "僅規則")
+      : null;
     const probeBtn = el("button", { class: "btn", title: "探測繞過" }, "探測");
     const edit = el("button", { class: "btn" }, "編輯");
     const del = el("button", { class: "btn danger" }, "刪除");
 
     launch.addEventListener("click", async () => {
+      launch.disabled = true;
       try {
         const sess = await Service.LaunchApp(a.id);
-        toast("已啟動 " + sess.app_name + "（PID " + sess.root_pid + "）", "ok");
+        const l3Note = isL3 && sess.l3_pid ? "，L3 PID " + sess.l3_pid : "";
+        toast("已啟動 " + sess.app_name + "（目標 PID " + sess.root_pid + l3Note + "）", "ok");
         await refreshAll();
         render();
       } catch (e) {
         toast("啟動失敗：" + errText(e), "err");
+      } finally {
+        launch.disabled = false;
       }
     });
+    if (ruleBtn) {
+      ruleBtn.addEventListener("click", async () => {
+        ruleBtn.disabled = true;
+        try {
+          const sess = await Service.StartL3Rule(a.id);
+          toast("已為 " + sess.app_name + " 套用 L3 規則（僅規則，不啟動軟體）", "ok");
+          await refreshAll();
+          render();
+        } catch (e) {
+          toast("套用 L3 規則失敗：" + errText(e), "err");
+          render();
+        }
+      });
+    }
     probeBtn.addEventListener("click", async () => {
       // One click: prefill a clean probe form for this app and start probing.
       const appHasPlaceholder = (a.args ?? []).some((x) => x.includes("{{PROXY_URL}}"));
@@ -394,12 +478,12 @@ function renderApps(host: HTMLElement): void {
     const modeOptions: Array<[string, string]> = [
       ["L1", "L1 代理"],
       ["SYSTEM", "原生 · 系統代理"],
-      ["L3", "L3（M3）"],
+      ["L3", "L3 封包代理"],
     ];
     if (a.mode === "AUTO") modeOptions.push(["AUTO", "AUTO（舊設定）"]);
     const modeSel = select(modeOptions, a.mode);
     modeSel.className = "inline-select";
-    modeSel.title = "切換啟動模式：L1 強制走所選代理節點；原生啟動跟隨 Windows 系統代理；L3 將於 M3 啟用";
+    modeSel.title = "切換啟動模式：L1 強制走所選代理節點；原生啟動跟隨 Windows 系統代理；L3 以 ProxiFyre 封包轉發 TCP+UDP（需管理員）";
     modeSel.addEventListener("change", () => {
       modeSel.disabled = true;
       const next = modeSel.value;
@@ -411,7 +495,7 @@ function renderApps(host: HTMLElement): void {
     const verdictCell = el("div", { class: "verdict-cell" }, a.last_verdict ? verdictTag(a.last_verdict) : el("span", { class: "tag muted" }, "未探測"));
     const rec = recommendedMode(a.last_verdict ?? "");
     if (rec !== null && rec.mode !== a.mode) {
-      const applyText = rec.mode === "SYSTEM" ? "套用：原生" : rec.mode === "L1" ? "套用：L1" : "設為 L3（M3）";
+      const applyText = rec.mode === "SYSTEM" ? "套用：原生" : rec.mode === "L1" ? "套用：L1" : "套用：L3";
       const applyBtn = el("button", { class: "btn tiny suggest", title: rec.label }, applyText);
       applyBtn.addEventListener("click", () => {
         applyBtn.disabled = true;
@@ -440,7 +524,7 @@ function renderApps(host: HTMLElement): void {
         el("td", null, modeSel),
         el("td", null, proxyCell),
         el("td", null, verdictCell),
-        el("td", { class: "actions" }, el("div", { class: "row-actions" }, launch, probeBtn, edit, del)),
+        el("td", { class: "actions" }, el("div", { class: "row-actions" }, launch, ruleBtn, probeBtn, edit, del)),
       ),
     );
   }
@@ -917,6 +1001,21 @@ function renderProbe(host: HTMLElement): void {
 
 // ------------------------------------------------------------------ 運行會話
 
+// confirmStopAllL3 是「一鍵停用 L3」的唯一處理器，renderSessions 與 renderL3 共用，
+// 避免兩處 confirmDialog 流程各自漂移。
+function confirmStopAllL3(): void {
+  confirmDialog("確定要停用所有 L3 引擎並還原為原生狀態嗎？", async () => {
+    try {
+      const n = await Service.StopAllL3();
+      toast("已停用 " + n + " 個 L3 會話並恢復原生狀態", "ok");
+      await refreshAll();
+      render();
+    } catch (e) {
+      toast("停用 L3 失敗：" + errText(e), "err");
+    }
+  });
+}
+
 function renderSessions(host: HTMLElement): void {
   const clearBtn = el("button", { class: "btn" }, "清除已結束");
   clearBtn.addEventListener("click", async () => {
@@ -929,14 +1028,25 @@ function renderSessions(host: HTMLElement): void {
       toast("清除失敗：" + errText(e), "err");
     }
   });
-  host.append(pageHead("運行會話", "每 2 秒自動刷新；停止會關閉整個行程樹（Job Object KILL_ON_JOB_CLOSE）。", clearBtn));
+  const hasL3 = state.l3Status?.running === true || state.sessions.some((s) => s.running && s.mode === "L3");
+  const stopL3 = el("button", { class: "btn danger" }, "一鍵停用 L3");
+  stopL3.addEventListener("click", confirmStopAllL3);
+  host.append(
+    pageHead(
+      "運行會話",
+      "每 2 秒自動刷新；停止會關閉整個行程樹（Job Object KILL_ON_JOB_CLOSE）。L3 會話以獨立 ProxiFyre 子進程轉發 TCP+UDP。",
+      clearBtn,
+      ...(hasL3 ? [stopL3] : []),
+    ),
+  );
 
-  const { root: t, body } = table(["軟體", "代理", "Root PID", "啟動時間", "結束時間", "狀態", "操作"]);
+  const { root: t, body } = table(["軟體", "模式", "代理", "PID", "啟動時間", "結束時間", "狀態", "操作"]);
   if (state.sessions.length === 0) {
-    body.append(el("tr", null, el("td", { class: "empty", colspan: "7" }, "目前沒有任何會話。")));
+    body.append(el("tr", null, el("td", { class: "empty", colspan: "8" }, "目前沒有任何會話。")));
   }
   for (const s of state.sessions) {
-    const stop = el("button", { class: "btn danger" }, "停止進程樹");
+    const isL3 = s.mode === "L3";
+    const stop = el("button", { class: "btn danger" }, isL3 ? "停止 L3" : "停止進程樹");
     stop.disabled = !s.running;
     stop.addEventListener("click", async () => {
       try {
@@ -948,13 +1058,29 @@ function renderSessions(host: HTMLElement): void {
         toast("停止失敗：" + errText(e), "err");
       }
     });
+    // 模式欄：L1 / 原生 / L3 色標；L3 僅規則會話再加掛「僅規則」標籤。
+    const modeTags: HTMLElement[] = [];
+    if (isL3) {
+      modeTags.push(el("span", { class: "tag l3" }, "L3"));
+      if (s.rule_only) modeTags.push(el("span", { class: "tag muted" }, "僅規則"));
+    } else if (s.mode === "SYSTEM") {
+      modeTags.push(el("span", { class: "tag sys" }, "原生"));
+    } else {
+      modeTags.push(el("span", { class: "tag l1" }, "L1"));
+    }
+    const pidText = isL3
+      ? s.rule_only
+        ? "L3:" + (s.l3_pid ?? 0)
+        : s.root_pid + " (L3:" + (s.l3_pid ?? 0) + ")"
+      : String(s.root_pid);
     body.append(
       el(
         "tr",
         null,
         el("td", null, s.app_name),
+        el("td", null, el("div", { class: "inline" }, ...modeTags)),
         el("td", { class: "mono" }, s.proxy_display),
-        el("td", { class: "mono" }, String(s.root_pid)),
+        el("td", { class: "mono" }, pidText),
         el("td", { class: "mono" }, fmtTime(s.started_at)),
         el("td", { class: "mono" }, s.exited_at ? fmtTime(s.exited_at) : "-"),
         el("td", null, s.running ? el("span", { class: "tag ok" }, "運行中") : el("span", { class: "tag muted" }, "已結束")),
@@ -965,9 +1091,528 @@ function renderSessions(host: HTMLElement): void {
   host.append(card("會話", t));
 }
 
+// ------------------------------------------------------------------ L3 引擎
+
+// ------------------------------------------------------------------ L3 安裝／卸載／提權
+
+// restartAsAdminFlow 是「以管理員身分重啟」的唯一處理器：有運行中會話時先確認，
+// 避免使用者不知情下被關掉工作階段。
+function restartAsAdminFlow(): void {
+  const go = async (): Promise<void> => {
+    try {
+      await Service.RestartAsAdmin("l3");
+      toast("正在以系統管理員身分重啟 ProxyManager…", "info");
+    } catch (e) {
+      const msg = errText(e);
+      // 使用者在 UAC 視窗按「否」時後端回傳含 cancelled 的錯誤，屬正常取消而非失敗。
+      if (msg.toLowerCase().includes("cancelled") || msg.includes("取消")) {
+        toast("已取消管理員提權重啟", "info");
+      } else {
+        toast("以管理員身分重啟失敗：" + msg, "err");
+      }
+    }
+  };
+  if (state.sessions.some((s) => s.running)) {
+    confirmDialog("以系統管理員身分重啟將關閉目前執行中的工作階段，確定要繼續嗎？", () => {
+      void go();
+    });
+    return;
+  }
+  void go();
+}
+
+function openInstallModal(): void {
+  const isAdmin = state.l3Preflight?.is_admin === true;
+
+  const sourceSel = select(
+    [
+      ["github", "線上官方下載（GitHub Releases + 強制 SHA-256 校驗，會一併安裝 NDISAPI 驅動）"],
+      ["local", "使用已下載的本地安裝檔（.exe / .msi）"],
+    ],
+    "github",
+  );
+  // 代理節點清單只顯示名稱與端點，絕不顯示密碼明文。
+  const proxySel = select(
+    [
+      ["", "（系統直連／環境代理）"],
+      ...state.proxies.map((p) => [p.id, p.name + " (" + p.protocol + "://" + p.host + ":" + p.port + ")"] as [string, string]),
+    ],
+    "",
+  );
+  const localIn = input("text", "", "例如：C:\\Downloads\\ProxiFyre-Setup.exe");
+  const browse = el("button", { class: "btn" }, "瀏覽 .exe / .msi");
+  browse.addEventListener("click", async () => {
+    try {
+      const picked = await Service.PickInstallerFile();
+      if (picked) localIn.value = picked;
+    } catch (e) {
+      toast("選檔失敗：" + errText(e), "err");
+    }
+  });
+
+  const githubBlock = field(
+    "下載使用代理節點",
+    proxySel,
+    "若無法直連 GitHub 可選擇既有代理節點；清單絕不顯示密碼明文",
+  );
+  const localBlock = field(
+    "本地安裝檔路徑",
+    el("div", { class: "inline" }, localIn, browse),
+    "支援 .exe 與 .msi 安裝檔；安裝時會以管理員權限啟動安裝程式",
+  );
+  const syncSource = (): void => {
+    const isGithub = sourceSel.value === "github";
+    githubBlock.style.display = isGithub ? "" : "none";
+    localBlock.style.display = isGithub ? "none" : "";
+  };
+  sourceSel.addEventListener("change", syncSource);
+
+  const autoElevate = el("input", { type: "checkbox" });
+  autoElevate.checked = !isAdmin;
+  autoElevate.disabled = isAdmin;
+  const elevateBlock = isAdmin
+    ? field("安裝後主動提權", el("div", { class: "hint" }, "目前已為系統管理員，安裝完成後無需重啟"))
+    : field(
+        "安裝後主動提權",
+        el("label", { class: "check" }, autoElevate, "安裝完成後自動以系統管理員身分重啟 ProxyManager"),
+        "啟用 L3 需要管理員權限；若目前有執行中會話，重啟前將一併關閉",
+      );
+
+  const body = el(
+    "div",
+    { class: "modal-body-inner" },
+    field("安裝來源", sourceSel),
+    githubBlock,
+    localBlock,
+    elevateBlock,
+  );
+  const cancel = el("button", { class: "btn" }, "取消");
+  const start = el("button", { class: "btn primary" }, "開始安裝");
+  const close = openModal("安裝 L3 引擎（ProxiFyre + NDISAPI 驅動）", body, cancel, start);
+  cancel.addEventListener("click", close);
+  syncSource();
+
+  start.addEventListener("click", async () => {
+    const source = sourceSel.value;
+    const localPath = source === "local" ? localIn.value.trim() : "";
+    if (source === "local" && localPath === "") {
+      toast("請先選擇本地安裝檔（.exe / .msi）", "err");
+      return;
+    }
+    start.disabled = true;
+    cancel.disabled = true;
+    start.textContent = "下載／安裝中（請留意 UAC 視窗）…";
+    state.l3OpBusy = true;
+    try {
+      const req = new app.L3InstallRequest({
+        source,
+        local_path: localPath,
+        proxy_id: source === "github" ? proxySel.value : "",
+        auto_elevate: isAdmin ? false : autoElevate.checked,
+      });
+      const resp = await Service.InstallL3(req);
+      close();
+      if (resp.restarting_as_admin === true) {
+        toast("L3 引擎安裝完成，正在以系統管理員身分重啟 ProxyManager…", "ok");
+      } else if (resp.elevate_error) {
+        await refreshAll();
+        toast("L3 引擎安裝完成，但自動提權未完成：" + resp.elevate_error, "info");
+      } else {
+        await refreshAll();
+        toast("L3 引擎安裝完成" + (resp.result?.detail ? "（" + resp.result.detail + "）" : ""), "ok");
+      }
+    } catch (e) {
+      // 失敗時解除鎖定，讓使用者修正欄位或取消，不把彈窗鎖死。
+      start.disabled = false;
+      cancel.disabled = false;
+      start.textContent = "開始安裝";
+      toast("安裝失敗：" + errText(e), "err");
+    } finally {
+      state.l3OpBusy = false;
+      render();
+    }
+  });
+}
+
+function openUninstallModal(): void {
+  const pkg = state.l3Install?.driver_package_present === true;
+  const includeDriver = el("input", { type: "checkbox" });
+  includeDriver.checked = pkg;
+  includeDriver.disabled = !pkg;
+
+  const body = el(
+    "div",
+    { class: "modal-body-inner" },
+    el(
+      "div",
+      { class: "notice warn" },
+      el(
+        "div",
+        { class: "notice-text" },
+        "卸載前將自動停止所有運行中的 L3 會話、還原 app-config.json，並停止背景服務 ProxiFyreService。",
+      ),
+    ),
+    field(
+      "一併移除驅動",
+      el("label", { class: "check" }, includeDriver, "一併卸載 Windows Packet Filter（ndisrd）驅動"),
+      pkg
+        ? "若本機另有 WireSock VPN 等共用 NDISAPI 驅動的軟體，可取消勾選以保留驅動"
+        : "系統未偵測到 Windows Packet Filter 安裝套件",
+    ),
+  );
+  const cancel = el("button", { class: "btn" }, "取消");
+  const confirm = el("button", { class: "btn danger" }, "確認卸載");
+  const close = openModal("卸載 L3 引擎", body, cancel, confirm);
+  cancel.addEventListener("click", close);
+
+  confirm.addEventListener("click", async () => {
+    confirm.disabled = true;
+    cancel.disabled = true;
+    confirm.textContent = "卸載中（請留意 UAC 視窗）…";
+    state.l3OpBusy = true;
+    try {
+      const res = await Service.UninstallL3(includeDriver.checked);
+      close();
+      await refreshAll();
+      const removed: string[] = [];
+      if (res.proxifyre_removed) removed.push("ProxiFyre");
+      if (res.driver_removed) removed.push("Windows Packet Filter 驅動");
+      const head = removed.length > 0 ? "已卸載 " + removed.join("、") : "卸載完成（未移除任何安裝套件）";
+      toast(head + (res.detail ? "：" + res.detail : ""), "ok");
+    } catch (e) {
+      confirm.disabled = false;
+      cancel.disabled = false;
+      confirm.textContent = "確認卸載";
+      toast("卸載失敗：" + errText(e), "err");
+    } finally {
+      state.l3OpBusy = false;
+      render();
+    }
+  });
+}
+
+function renderL3(host: HTMLElement): void {
+  const pf = state.l3Preflight;
+  const st = state.l3Status;
+  const f = state.l3Form;
+  const running = st?.running === true;
+
+  const recheck = el("button", { class: "btn" }, "重新檢查");
+  recheck.addEventListener("click", async () => {
+    recheck.disabled = true;
+    try {
+      const [preflight, status, installState] = await Promise.all([
+        Service.GetL3Preflight(),
+        Service.GetL3Status(),
+        Service.GetL3InstallState(),
+      ]);
+      state.l3Preflight = preflight;
+      state.l3Status = status;
+      state.l3Install = installState;
+      render();
+    } catch (e) {
+      toast("重新檢查失敗：" + errText(e), "err");
+      recheck.disabled = false;
+    }
+  });
+  const killL3 = el("button", { class: "btn danger" }, "一鍵停用 L3 恢復原生狀態");
+  killL3.addEventListener("click", confirmStopAllL3);
+
+  // 未提權時才提供「以管理員身分重啟」；已提權時重啟沒有意義，直接隱藏。
+  const headActions: HTMLElement[] = [recheck];
+  if (!pf?.is_admin) {
+    const elevate = el("button", { class: "btn primary" }, "以管理員身分重啟");
+    elevate.disabled = state.l3OpBusy || state.l3Install?.busy === true;
+    elevate.addEventListener("click", restartAsAdminFlow);
+    headActions.push(elevate);
+  }
+  headActions.push(killL3);
+
+  host.append(
+    pageHead(
+      "L3 引擎（ProxiFyre）",
+      "透過獨立子進程調用外掛（AGPL-3.0 隔離）；啟動前強制執行上游 SOCKS5 TCP + UDP Associate 自檢。",
+      ...headActions,
+    ),
+  );
+
+  // 反作弊相容性提醒：常駐顯示，對應 PLAN.md §5。
+  host.append(
+    el(
+      "div",
+      { class: "notice warn" },
+      el(
+        "div",
+        { class: "notice-text" },
+        "反作弊相容性提醒：L3 依賴 Windows Packet Filter（NDISAPI / ndisrd）驅動，極少數嚴苛內核反作弊（如 Riot Vanguard）可能排斥此驅動。本工具絕不嘗試繞過反作弊；若遇衝突，可隨時點右上角「一鍵停用 L3 恢復原生狀態」。",
+      ),
+    ),
+  );
+
+  if (pf?.has_orphan_backup) {
+    const recover = el("button", { class: "btn danger" }, "一鍵還原備份");
+    recover.addEventListener("click", async () => {
+      recover.disabled = true;
+      try {
+        await Service.RecoverL3Backup();
+        toast("已還原 L3 設定備份", "ok");
+        await refreshAll();
+        render();
+      } catch (e) {
+        toast("還原備份失敗：" + errText(e), "err");
+        render();
+      }
+    });
+    host.append(
+      el(
+        "div",
+        { class: "notice bad" },
+        el(
+          "div",
+          { class: "notice-text" },
+          "偵測到未還原的 ProxiFyre 設定備份（可能為前次異常中斷所致）。啟動 L3 前必須先還原備份，否則會拒絕啟動。",
+        ),
+        recover,
+      ),
+    );
+  }
+
+  // ---- 卡片 1：前置環境檢查（唯讀診斷）
+  const issues = pf?.issues ?? [];
+  const preBody = el(
+    "div",
+    { class: "card-body" },
+    el(
+      "div",
+      { class: "kv" },
+      el("div", { class: "k" }, "整體狀態"),
+      el("div", { class: "v" }, pf === null ? "讀取中…" : pf.ready ? el("span", { class: "tag ok" }, "就緒") : el("span", { class: "tag bad" }, "未就緒")),
+      el("div", { class: "k" }, "管理員權限"),
+      el("div", { class: "v" }, pf?.is_admin ? "已提權" : "未提權（L3 啟動需管理員）"),
+      el("div", { class: "k" }, "ProxiFyre 執行檔"),
+      el("div", { class: "v" }, (pf?.exe_path || "（未設定）") + (pf?.exe_found ? "（存在）" : "（不存在）")),
+      el("div", { class: "k" }, "NDISAPI 驅動"),
+      el("div", { class: "v" }, (pf?.driver_installed ? "已安裝" : "未安裝") + " · " + (pf?.driver_running ? "運行中" : "未運行") + " · " + (pf?.driver_detail || "-")),
+      el("div", { class: "k" }, "背景服務衝突"),
+      el("div", { class: "v" }, pf?.service_conflict ? "ProxiFyreService 執行中（衝突）" : "無"),
+      el("div", { class: "k" }, "規則檔路徑"),
+      el("div", { class: "v" }, pf?.config_path || "-"),
+      el("div", { class: "k" }, "備份狀態"),
+      el("div", { class: "v" }, pf?.has_orphan_backup ? "有未還原的殘留備份" : "正常"),
+    ),
+  );
+  if (issues.length > 0) {
+    preBody.append(el("ul", { class: "issue-list" }, ...issues.map((i) => el("li", null, i))));
+  }
+  // 未就緒時提供可執行的前置安裝與排障指引（純文字節點，絕不使用 innerHTML）。
+  if (!pf?.ready) {
+    preBody.append(
+      el(
+        "div",
+        { class: "l3-guide" },
+        el("div", { class: "l3-guide-title" }, "前置安裝與排障指引"),
+        el(
+          "ol",
+          { class: "l3-guide-steps" },
+          el(
+            "li",
+            null,
+            "安裝 Windows Packet Filter（NDISAPI / ndisrd）驅動，並下載 ProxiFyre v2.9.0 以上版本：https://github.com/wiresock/proxifyre/releases ，完成後於下方「ProxiFyre 外掛設定」指定 ProxiFyre.exe 路徑。",
+          ),
+          el(
+            "li",
+            null,
+            "若背景服務衝突（ProxiFyreService 執行中），請於系統管理員 PowerShell 執行 Stop-Service ProxiFyreService。",
+          ),
+          el(
+            "li",
+            null,
+            "啟動 L3 需以「系統管理員身分」執行 ProxyManager；日常 L1 啟動與繞過探測無需管理員權限。",
+          ),
+          el(
+            "li",
+            null,
+            "亦可直接點上方『一鍵安裝 L3 引擎』與『以管理員身分重啟』完成前置準備。",
+          ),
+        ),
+      ),
+    );
+  }
+  // ---- 卡片 0：一鍵安裝與卸載（置於前置檢查之前，一進頁就看得到入口）
+  const inst = state.l3Install;
+  const busy = state.l3OpBusy || inst?.busy === true;
+
+  const installBtn = el("button", { class: "btn primary" }, "一鍵安裝 L3 引擎");
+  installBtn.disabled = busy;
+  installBtn.addEventListener("click", () => openInstallModal());
+
+  const uninstallBtn = el("button", { class: "btn danger" }, "一鍵卸載 L3 引擎");
+  const uninstallDisabled = busy || inst?.can_uninstall !== true;
+  uninstallBtn.disabled = uninstallDisabled;
+  if (uninstallDisabled) {
+    uninstallBtn.title =
+      "系統已安裝程式清單中未偵測到可卸載的 ProxiFyre 或 Windows Packet Filter 套件（綠色解壓版請手動刪除資料夾）";
+  }
+  uninstallBtn.addEventListener("click", () => openUninstallModal());
+
+  const installKv = el(
+    "div",
+    { class: "kv" },
+    el("div", { class: "k" }, "ProxiFyre 套件"),
+    el(
+      "div",
+      { class: "v" },
+      inst?.proxifyre_installed
+        ? "已安裝" + (inst.proxifyre_version ? "（" + inst.proxifyre_version + "）" : "")
+        : "未偵測到安裝套件",
+    ),
+    el("div", { class: "k" }, "Windows Packet Filter（ndisrd）驅動"),
+    el(
+      "div",
+      { class: "v" },
+      inst?.driver_package_present
+        ? "已安裝" + (inst.driver_version ? "（" + inst.driver_version + "）" : "")
+        : inst?.driver_installed
+          ? "驅動已註冊（非安裝套件）"
+          : "未安裝",
+    ),
+    el("div", { class: "k" }, "目前權限"),
+    el(
+      "div",
+      { class: "v" },
+      pf?.is_admin ? "系統管理員（可直接啟動 L3）" : "標準使用者（安裝完成後將主動提示以管理員重啟）",
+    ),
+  );
+
+  host.append(
+    card(
+      "一鍵安裝與卸載（ProxiFyre + NDISAPI 驅動）",
+      el("div", { class: "card-body" }, installKv, el("div", { class: "inline install-actions" }, installBtn, uninstallBtn)),
+    ),
+  );
+
+  host.append(card("前置環境檢查", preBody));
+
+  // ---- 卡片 2：ProxiFyre 外掛設定
+  const pathIn = input("text", f.path, "C:\\Program Files\\ProxiFyre\\ProxiFyre.exe");
+  const browse = el("button", { class: "btn" }, "瀏覽 .exe");
+  pathIn.disabled = running;
+  browse.disabled = running;
+  const logSel = select(
+    [
+      ["None", "None"],
+      ["Error", "Error"],
+      ["Info", "Info"],
+      ["Debug", "Debug"],
+      ["All", "All"],
+    ],
+    f.logLevel,
+  );
+  const lan = el("input", { type: "checkbox" });
+  lan.checked = f.bypassLan;
+  const markDirty = (): void => {
+    f.path = pathIn.value;
+    f.logLevel = logSel.value;
+    f.bypassLan = lan.checked;
+    f.dirty = true;
+  };
+  pathIn.addEventListener("input", markDirty);
+  logSel.addEventListener("change", markDirty);
+  lan.addEventListener("change", markDirty);
+  browse.addEventListener("click", async () => {
+    try {
+      const picked = await Service.PickExecutable();
+      if (picked) {
+        pathIn.value = picked;
+        markDirty();
+      }
+    } catch (e) {
+      toast("選檔失敗：" + errText(e), "err");
+    }
+  });
+  const save = el("button", { class: "btn primary" }, "儲存設定");
+  save.addEventListener("click", async () => {
+    save.disabled = true;
+    try {
+      const cfg = new profile.L3Settings({
+        backend: "proxifyre",
+        proxifyre_path: pathIn.value.trim(),
+        bypass_lan: lan.checked,
+        log_level: logSel.value,
+      });
+      await Service.SaveL3Settings(cfg);
+      f.dirty = false;
+      toast("已儲存 L3 設定", "ok");
+      await refreshAll();
+      render();
+    } catch (e) {
+      toast("儲存 L3 設定失敗：" + errText(e), "err");
+      save.disabled = false;
+    }
+  });
+
+  host.append(
+    card(
+      "ProxiFyre 外掛設定",
+      el(
+        "div",
+        { class: "card-body" },
+        field(
+          "ProxiFyre.exe 路徑",
+          el("div", { class: "inline" }, pathIn, browse),
+          running ? "L3 運行中不可更改路徑，請先停用 L3" : "留空則依預設搜尋路徑自動尋找 ProxiFyre.exe",
+        ),
+        field("日誌等級", logSel, "寫入 ProxiFyre 設定檔的日誌等級"),
+        field("　", el("label", { class: "check" }, lan, "繞過區域網路（Bypass LAN）"), "建議保持開啟，確保區網、VPN 與 WSL 不受影響"),
+        el("div", { class: "inline" }, save),
+      ),
+    ),
+  );
+
+  // ---- 卡片 3：運行狀態與生效規則
+  const statusKv = el(
+    "div",
+    { class: "kv" },
+    el("div", { class: "k" }, "後端名稱"),
+    el("div", { class: "v" }, st?.backend || pf?.backend || "proxifyre"),
+    el("div", { class: "k" }, "運行狀態"),
+    el("div", { class: "v" }, running ? "運行中 · PID " + (st?.pid ?? 0) : "未啟動"),
+    el("div", { class: "k" }, "設定檔路徑"),
+    el("div", { class: "v" }, st?.config_path || pf?.config_path || "-"),
+    el("div", { class: "k" }, "備份保護"),
+    el("div", { class: "v" }, st?.backup_active ? "已建立備份（停止時自動還原）" : "無"),
+    el("div", { class: "k" }, "啟動時間"),
+    el("div", { class: "v" }, st?.started_at ? fmtTime(st.started_at) : "-"),
+  );
+  if (st?.last_error) {
+    statusKv.append(el("div", { class: "k" }, "最後錯誤"), el("div", { class: "v err-text" }, st.last_error));
+  }
+  const rules = table(["軟體", "匹配規則（進程名／目錄白名單）", "上游 SOCKS5"]);
+  const list = st?.active_rules ?? [];
+  if (list.length === 0) {
+    rules.body.append(el("tr", null, el("td", { class: "empty", colspan: "3" }, "目前沒有生效中的 L3 規則。")));
+  }
+  for (const r of list) {
+    rules.body.append(
+      el(
+        "tr",
+        null,
+        el("td", null, r.app_name),
+        el("td", { class: "mono" }, (r.app_names ?? []).join("、") || "-"),
+        el("td", { class: "mono" }, r.proxy_display || "-"),
+      ),
+    );
+  }
+  host.append(card("運行狀態與生效規則", el("div", null, el("div", { class: "card-body" }, statusKv), rules.root)));
+}
+
 // ------------------------------------------------------------------ 主框架
 
 function render(): void {
+  // 同一分頁重繪時保存 .main 的捲動位置，避免背景輪詢把使用者捲回頂部；
+  // 切換分頁時不還原（回到頂部）。
+  const prevMain = lastRenderedView === state.view ? root.querySelector<HTMLElement>(".main") : null;
+  const prevScroll = prevMain ? prevMain.scrollTop : 0;
   clear(root);
   const nav = el("div", { class: "nav" });
   navHost = nav;
@@ -984,7 +1629,7 @@ function render(): void {
   const foot = el(
     "div",
     { class: "sidebar-foot" },
-    el("div", { class: "ver" }, "v" + (state.info?.version ?? "0.1.0") + " · 免管理員 L1 · 關閉縮至托盤"),
+    el("div", { class: "ver" }, "v" + (state.info?.version ?? "1.0.0-m3") + " · 日常 L1 免管理員 · L3 需管理員啟動 · 關閉縮至托盤"),
     el("div", null, state.info?.data_path ?? ""),
     quitBtn,
   );
@@ -993,14 +1638,22 @@ function render(): void {
   renderNav();
   if (state.view === "apps") renderApps(main);
   else if (state.view === "proxies") renderProxies(main);
+  else if (state.view === "l3") renderL3(main);
   else if (state.view === "probe") renderProbe(main);
   else renderSessions(main);
+  if (prevMain) main.scrollTop = prevScroll;
+  lastRenderedView = state.view;
   schedulePoll();
 }
 
 async function boot(): Promise<void> {
   try {
     await refreshAll();
+    // 安裝完成後主動提權重啟（--view l3）時，啟動後直接落回「L3 引擎」分頁。
+    const iv = state.info?.initial_view;
+    if (iv === "apps" || iv === "proxies" || iv === "l3" || iv === "probe" || iv === "sessions") {
+      state.view = iv as View;
+    }
     await refreshHistory();
   } catch (e) {
     toast("初始化失敗：" + errText(e), "err");

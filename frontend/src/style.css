@@ -55,6 +55,8 @@ html, body {
   background: var(--bad); color: #fff; font-size: 12px; font-weight: 700; text-align: center;
 }
 .badge.zero { background: #3a4656; color: var(--muted); }
+.badge.l3-on { background: var(--ok); }
+.badge.warn { background: var(--warn); color: #1b1407; }
 
 .sidebar-foot {
   margin-top: auto; padding: 12px 8px 0; border-top: 1px solid var(--line);
@@ -186,13 +188,13 @@ td.actions .btn { margin-right: 6px; padding: 5px 10px; font-size: 12px; }
 .table-wrap { width: 100%; overflow-x: auto; }
 
 /* 軟體清單：固定欄寬的零跳動佈局（第 2–5 欄鎖定，第 1 欄吃滿剩餘空間） */
-table.apps-table { table-layout: fixed; min-width: 820px; }
+table.apps-table { table-layout: fixed; min-width: 870px; }
 table.apps-table th, table.apps-table td { padding: 9px 8px; vertical-align: middle; }
 table.apps-table th:nth-child(1), table.apps-table td:nth-child(1) { min-width: 180px; }
 table.apps-table th:nth-child(2) { width: 142px; }
 table.apps-table th:nth-child(3) { width: 148px; }
 table.apps-table th:nth-child(4) { width: 156px; }
-table.apps-table th:nth-child(5) { width: 228px; }
+table.apps-table th:nth-child(5) { width: 276px; }
 
 .app-cell { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .app-name {
@@ -213,4 +215,35 @@ table.apps-table .inline-select { width: 100%; max-width: none; height: 30px; }
 }
 
 .row-actions { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+
+/* L3 頁：提醒條與診斷清單 */
+.notice {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  border: 1px solid var(--line); border-radius: 10px;
+  padding: 10px 14px; margin-bottom: 14px; font-size: 13px; line-height: 1.6;
+}
+.notice.warn { background: #2b1f0e; border-color: #6b3d17; color: #f0c987; }
+.notice.bad { background: #2a1513; border-color: #5a2b28; color: #ffb3ad; }
+.notice-text { flex: 1 1 auto; }
+.issue-list { margin: 12px 0 0; padding-left: 18px; color: #ffb3ad; font-size: 12.5px; line-height: 1.7; }
+.err-text { color: var(--bad); font-weight: 600; }
 table.apps-table td.actions .btn { margin-right: 0; padding: 5px 8px; }
+
+/* L3 頁：未就緒時的前置安裝與排障指引 */
+.l3-guide {
+  margin-top: 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 10px 14px;
+  background: #10202b;
+  color: #cfe6f5;
+  font-size: 12.5px;
+  line-height: 1.7;
+}
+.l3-guide-title { font-weight: 600; margin-bottom: 6px; }
+.l3-guide-steps { margin: 0; padding-left: 18px; }
+.l3-guide-steps li { margin-bottom: 4px; }
+
+/* L3 頁：一鍵安裝／卸載卡片的按鈕列與彈窗間距 */
+.install-actions { margin-top: 12px; flex-wrap: wrap; }
+.modal-body-inner { display: flex; flex-direction: column; gap: 12px; }

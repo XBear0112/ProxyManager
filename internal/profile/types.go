@@ -15,6 +15,41 @@ const SchemaVersion = 1
 // MaxHistoryEntries 是探測歷史保留的最大筆數。
 const MaxHistoryEntries = 100
 
+// L3 引擎設定常數。
+const (
+	// L3BackendProxiFyre 是目前唯一允許的 L3 後端識別碼。
+	L3BackendProxiFyre = "proxifyre"
+	// DefaultL3LogLevel 是 L3 後端預設日誌等級。
+	DefaultL3LogLevel = "Error"
+)
+
+// IsValidL3LogLevel 回傳 level 是否為 L3 後端支援的日誌等級；
+// 這是 L3 日誌等級的唯一事實來源（l3 套件與 store 皆引用此函式）。
+func IsValidL3LogLevel(level string) bool {
+	switch level {
+	case "None", "Error", "Info", "Debug", "All":
+		return true
+	default:
+		return false
+	}
+}
+
+// L3Settings 描述 L3 引擎的持久化設定。
+type L3Settings struct {
+	Backend       string `json:"backend,omitempty"`
+	ProxiFyrePath string `json:"proxifyre_path,omitempty"`
+	BypassLAN     *bool  `json:"bypass_lan,omitempty"`
+	LogLevel      string `json:"log_level,omitempty"`
+}
+
+// EffectiveBypassLAN 回傳實際生效的 LAN 繞過設定；未明確設定時預設為 true。
+func (l L3Settings) EffectiveBypassLAN() bool {
+	if l.BypassLAN == nil {
+		return true
+	}
+	return *l.BypassLAN
+}
+
 // 支援的代理協定。
 const (
 	ProtocolHTTP   = "http"
@@ -105,6 +140,7 @@ type DataFile struct {
 	Proxies       []ProxyProfile      `json:"proxies"`
 	Apps          []AppProfile        `json:"apps"`
 	History       []ProbeHistoryEntry `json:"history"`
+	L3            L3Settings          `json:"l3,omitempty"`
 }
 
 func cloneStrings(in []string) []string {
@@ -157,8 +193,18 @@ func cloneHistory(h ProbeHistoryEntry) ProbeHistoryEntry {
 	return h
 }
 
+// cloneL3Settings 深拷貝 L3 設定；BypassLAN 是指標，必須獨立複製。
+func cloneL3Settings(in L3Settings) L3Settings {
+	out := in
+	if in.BypassLAN != nil {
+		v := *in.BypassLAN
+		out.BypassLAN = &v
+	}
+	return out
+}
+
 func cloneData(d DataFile) DataFile {
-	out := DataFile{SchemaVersion: d.SchemaVersion}
+	out := DataFile{SchemaVersion: d.SchemaVersion, L3: cloneL3Settings(d.L3)}
 	out.Proxies = make([]ProxyProfile, 0, len(d.Proxies))
 	for _, p := range d.Proxies {
 		out.Proxies = append(out.Proxies, cloneProxy(p))

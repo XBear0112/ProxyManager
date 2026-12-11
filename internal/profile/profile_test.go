@@ -629,3 +629,89 @@ func TestWriteFailure_NoStatePollution(t *testing.T) {
 		}
 	}
 }
+
+func TestL3SettingsDefaultsAndBackwardCompat(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "profiles.json")
+	body := "{\"schema_version\":1,\"proxies\":[],\"apps\":[],\"history\":[]}"
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	s, err := NewStore(path)
+	if err != nil {
+		t.Fatalf("v1 file without l3 must load: %v", err)
+	}
+	got := s.GetL3Settings()
+	if got.Backend != L3BackendProxiFyre || got.LogLevel != DefaultL3LogLevel {
+		t.Fatalf("unexpected defaults: %+v", got)
+	}
+	if got.BypassLAN != nil || !got.EffectiveBypassLAN() {
+		t.Fatalf("BypassLAN must default to effective true: %+v", got)
+	}
+}
+
+func TestSaveL3SettingsValidationAndPersistence(t *testing.T) {
+	s, path := newTempStore(t)
+
+	if err := s.SaveL3Settings(L3Settings{Backend: "sing-box"}); err == nil {
+		t.Fatalf("expected unsupported backend error")
+	}
+	if err := s.SaveL3Settings(L3Settings{LogLevel: "Verbose"}); err == nil {
+		t.Fatalf("expected unsupported log level error")
+	}
+	if got := s.GetL3Settings(); got.Backend != L3BackendProxiFyre || got.LogLevel != DefaultL3LogLevel {
+		t.Fatalf("rejected save polluted state: %+v", got)
+	}
+
+	if err := s.SaveL3Settings(L3Settings{
+		Backend:       "  proxifyre  ",
+		ProxiFyrePath: "  C:/pf/ProxiFyre.exe ",
+		LogLevel:      " Debug ",
+		BypassLAN:     boolPtr(false),
+	}); err != nil {
+		t.Fatalf("SaveL3Settings: %v", err)
+	}
+	got := s.GetL3Settings()
+	if got.Backend != L3BackendProxiFyre || got.LogLevel != "Debug" || got.ProxiFyrePath != "C:/pf/ProxiFyre.exe" {
+		t.Fatalf("not normalized: %+v", got)
+	}
+	if got.EffectiveBypassLAN() {
+		t.Fatalf("BypassLAN must be false")
+	}
+	*got.BypassLAN = true
+	if again := s.GetL3Settings(); again.EffectiveBypassLAN() {
+		t.Fatalf("GetL3Settings leaked internal pointer")
+	}
+
+	reloaded, err := NewStore(path)
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if r := reloaded.GetL3Settings(); r.LogLevel != "Debug" || r.ProxiFyrePath != "C:/pf/ProxiFyre.exe" || r.EffectiveBypassLAN() {
+		t.Fatalf("not persisted: %+v", r)
+	}
+}
+
+func TestNewStore_RejectsInvalidL3Settings(t *testing.T) {
+	dir := t.TempDir()
+	cases := map[string]string{
+		"bad-backend":  "{\"schema_version\":1,\"proxies\":[],\"apps\":[],\"history\":[],\"l3\":{\"backend\":\"sing-box\"}}",
+		"bad-loglevel": "{\"schema_version\":1,\"proxies\":[],\"apps\":[],\"history\":[],\"l3\":{\"log_level\":\"Verbose\"}}",
+	}
+	for name, body := range cases {
+		path := filepath.Join(dir, name+".json")
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		if _, err := NewStore(path); err == nil {
+			t.Fatalf("expected NewStore to reject %s", name)
+		}
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read back: %v", err)
+		}
+		if string(got) != body {
+			t.Fatalf("rejected file was modified: %q", string(got))
+		}
+	}
+}

@@ -5,8 +5,12 @@ import (
 	"embed"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/wailsapp/wails/v2"
 	"github.com/wailsapp/wails/v2/pkg/options"
@@ -14,6 +18,7 @@ import (
 	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 
 	"proxymanager/internal/app"
+	"proxymanager/internal/l3"
 	"proxymanager/internal/profile"
 	"proxymanager/internal/tray"
 )
@@ -28,7 +33,56 @@ func main() {
 	}
 }
 
+// startupOptions 是命令列啟動參數。
+type startupOptions struct {
+	WaitPID uint32
+	View    string
+}
+
+// allowedStartupViews 是 --view 的白名單；無效值一律安全忽略。
+var allowedStartupViews = map[string]bool{
+	"apps":     true,
+	"proxies":  true,
+	"l3":       true,
+	"probe":    true,
+	"sessions": true,
+}
+
+// parseStartupOptions 解析 --wait-pid <uint32> 與 --view <string>；
+// 任何無效值都安全忽略，絕不崩潰。
+func parseStartupOptions(args []string) startupOptions {
+	var out startupOptions
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--wait-pid":
+			if i+1 < len(args) {
+				if v, err := strconv.ParseUint(strings.TrimSpace(args[i+1]), 10, 32); err == nil {
+					out.WaitPID = uint32(v)
+				}
+				i++
+			}
+		case "--view":
+			if i+1 < len(args) {
+				v := strings.ToLower(strings.TrimSpace(args[i+1]))
+				if allowedStartupViews[v] {
+					out.View = v
+				}
+				i++
+			}
+		}
+	}
+	return out
+}
+
 func run() error {
+	startup := parseStartupOptions(os.Args[1:])
+	// 提權重啟的新實例必須等舊的非管理員實例釋放 SingleInstanceLock。
+	if startup.WaitPID > 0 {
+		if err := l3.WaitForProcessExit(startup.WaitPID, 15*time.Second); err != nil {
+			return err
+		}
+	}
+
 	dataPath, err := profile.DefaultDataPath()
 	if err != nil {
 		return err
@@ -89,6 +143,22 @@ func run() error {
 			})
 		},
 		Quitter: func(ctx context.Context) { quitFunc(ctx) },
+		InitialView: startup.View,
+		InstallerPicker: func(ctx context.Context) (string, error) {
+			return wailsruntime.OpenFileDialog(ctx, wailsruntime.OpenDialogOptions{
+				Title: "選擇 ProxiFyre 安裝檔",
+				Filters: []wailsruntime.FileFilter{
+					{DisplayName: "Installer (*.exe;*.msi)", Pattern: "*.exe;*.msi"},
+				},
+			})
+		},
+		RelaunchElevated: func(args []string) error {
+			exe, err := os.Executable()
+			if err != nil {
+				return err
+			}
+			return l3.LaunchElevatedNoWait(exe, args, filepath.Dir(exe))
+		},
 	})
 	if err != nil {
 		return err

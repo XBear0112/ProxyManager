@@ -11,6 +11,7 @@ import (
 
 	"proxymanager/internal/app"
 	"proxymanager/internal/jobrunner"
+	"proxymanager/internal/l3"
 	"proxymanager/internal/nettable"
 	"proxymanager/internal/probe"
 	"proxymanager/internal/profile"
@@ -81,11 +82,21 @@ type fakeStarter struct {
 	cfgs    []jobrunner.LaunchConfig
 	handles []*fakeHandle
 	err     error
+	onStart func(jobrunner.LaunchConfig)
+}
+
+func (s *fakeStarter) setErr(err error) {
+	s.mu.Lock()
+	s.err = err
+	s.mu.Unlock()
 }
 
 func (s *fakeStarter) start(cfg jobrunner.LaunchConfig) (app.ProcessHandle, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.onStart != nil {
+		s.onStart(cfg)
+	}
 	if s.err != nil {
 		return nil, s.err
 	}
@@ -144,7 +155,7 @@ func TestGetAppInfo(t *testing.T) {
 	defer svc.Shutdown(context.Background())
 
 	info := svc.GetAppInfo()
-	if info.Version != "0.1.0-m2" {
+	if info.Version != "1.0.0-m3" {
 		t.Fatalf("version = %q", info.Version)
 	}
 	if info.DataPath != st.Path() {
@@ -868,19 +879,825 @@ func TestLaunchAppSystemModeNeedsNoProxy(t *testing.T) {
 	}
 }
 
-func TestLaunchAppRejectsL3(t *testing.T) {
+// ------------------------------------------------------------------ 8. L3 接縫（M3）
+
+type l3Recorder struct {
+	mu sync.Mutex
+	ev []string
+}
+
+func (r *l3Recorder) add(name string) {
+	r.mu.Lock()
+	r.ev = append(r.ev, name)
+	r.mu.Unlock()
+}
+
+func (r *l3Recorder) snapshot() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]string, len(r.ev))
+	copy(out, r.ev)
+	return out
+}
+
+func (r *l3Recorder) count(name string) int {
+	n := 0
+	for _, e := range r.snapshot() {
+		if e == name {
+			n++
+		}
+	}
+	return n
+}
+
+func (r *l3Recorder) indexOf(name string) int {
+	for i, e := range r.snapshot() {
+		if e == name {
+			return i
+		}
+	}
+	return -1
+}
+
+type mockL3Backend struct {
+	rec *l3Recorder
+
+	mu           sync.Mutex
+	applySpecs   []l3.SessionSpec
+	stopCalls    int
+	recoverCalls int
+	running      bool
+	pid          uint32
+	applyErr     error
+	// applyErrStopsBackend 模擬 ProxiFyreAdapter：Apply 失敗時還原備份並停止。
+	applyErrStopsBackend bool
+	stopErr              error
+	recoverErr           error
+	preflight            l3.PreflightReport
+}
+
+var _ l3.Backend = (*mockL3Backend)(nil)
+
+func newMockL3(rec *l3Recorder) *mockL3Backend {
+	return &mockL3Backend{rec: rec, pid: 4000}
+}
+
+func (m *mockL3Backend) Name() string { return "mock" }
+
+func (m *mockL3Backend) Preflight(ctx context.Context) l3.PreflightReport {
+	m.rec.add("preflight")
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.preflight
+}
+
+func (m *mockL3Backend) Apply(ctx context.Context, spec l3.SessionSpec) (l3.Status, error) {
+	m.rec.add("apply")
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cp := l3.SessionSpec{
+		Rules:     append([]l3.Rule(nil), spec.Rules...),
+		BypassLAN: spec.BypassLAN,
+		LogLevel:  spec.LogLevel,
+	}
+	m.applySpecs = append(m.applySpecs, cp)
+	if m.applyErr != nil {
+		if m.applyErrStopsBackend {
+			m.running = false
+		}
+		return l3.Status{}, m.applyErr
+	}
+	// 每次成功套用都重啟後端子進程，因此 PID 遞增（模擬真實熱更新）。
+	m.pid++
+	m.running = true
+	return l3.Status{Backend: "mock", Running: true, PID: m.pid}, nil
+}
+
+// setApplyFailure 讓後續 Apply 失敗；backendDies 模擬真實後端還原備份並停止。
+func (m *mockL3Backend) setApplyFailure(err error, backendDies bool) {
+	m.mu.Lock()
+	m.applyErr = err
+	m.applyErrStopsBackend = backendDies
+	m.mu.Unlock()
+}
+
+func (m *mockL3Backend) Stop(ctx context.Context) error {
+	m.rec.add("stop")
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.stopCalls++
+	m.running = false
+	return m.stopErr
+}
+
+func (m *mockL3Backend) Status() l3.Status {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return l3.Status{Backend: "mock", Running: m.running, PID: m.pid}
+}
+
+func (m *mockL3Backend) RecoverBackup() error {
+	m.rec.add("recover")
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.recoverCalls++
+	return m.recoverErr
+}
+
+func (m *mockL3Backend) applyCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.applySpecs)
+}
+
+func (m *mockL3Backend) stopCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.stopCalls
+}
+
+func (m *mockL3Backend) recoverCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.recoverCalls
+}
+
+func (m *mockL3Backend) lastSpec() l3.SessionSpec {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.applySpecs) == 0 {
+		return l3.SessionSpec{}
+	}
+	return m.applySpecs[len(m.applySpecs)-1]
+}
+
+func okProber(rec *l3Recorder) func(context.Context, socksprobe.Config) (*socksprobe.Result, error) {
+	return func(ctx context.Context, cfg socksprobe.Config) (*socksprobe.Result, error) {
+		rec.add("probe")
+		return &socksprobe.Result{TCPOK: true, UDPASSOCIATE: true, AuthMethod: "none"}, nil
+	}
+}
+
+func newL3Svc(t *testing.T, be *mockL3Backend, starter *fakeStarter, prober func(context.Context, socksprobe.Config) (*socksprobe.Result, error)) (*app.Service, *profile.Store) {
+	t.Helper()
 	st := newStore(t)
+	svc, err := app.NewService(st, app.Options{
+		L3Backend:    be,
+		Starter:      starter.start,
+		SocksProber:  prober,
+		Clock:        fixedClock(time.Date(2026, 12, 10, 5, 0, 0, 0, time.UTC)),
+		BypassProber: func(ctx context.Context, cfg probe.RunConfig) (*probe.Report, error) { return &probe.Report{}, nil },
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	return svc, st
+}
+
+func mustSocks5(t *testing.T, svc *app.Service, name string) profile.ProxyProfile {
+	t.Helper()
+	p, err := svc.SaveProxy(profile.ProxyProfile{
+		Name: name, Protocol: profile.ProtocolSOCKS5,
+		Host: "127.0.0.1", Port: 7897, Username: "u", Password: "s3cr3t",
+	})
+	if err != nil {
+		t.Fatalf("SaveProxy: %v", err)
+	}
+	return p
+}
+
+func mustL3App(t *testing.T, svc *app.Service, name, exe, proxyID string) profile.AppProfile {
+	t.Helper()
+	a, err := svc.SaveApp(profile.AppProfile{
+		Name: name, ExePath: exe, ProxyID: proxyID, Mode: profile.ModeL3,
+		L3DirWhitelist: []string{"C:\\games\\" + name},
+	})
+	if err != nil {
+		t.Fatalf("SaveApp: %v", err)
+	}
+	return a
+}
+
+func TestL3SettingsCRUDAndGuards(t *testing.T) {
+	rec := &l3Recorder{}
+	be := newMockL3(rec)
 	starter := &fakeStarter{}
-	svc, _ := app.NewService(st, app.Options{Starter: starter.start})
+	svc, _ := newL3Svc(t, be, starter, okProber(rec))
 	defer svc.Shutdown(context.Background())
 
-	a, _ := svc.SaveApp(profile.AppProfile{Name: "l3app", ExePath: "C:\\app.exe", Mode: profile.ModeL3})
-	_, err := svc.LaunchApp(a.ID)
-	if err == nil || !strings.Contains(err.Error(), "M3") {
-		t.Fatalf("err = %v, want M3 rejection", err)
+	if got := svc.GetL3Settings(); got.Backend != profile.L3BackendProxiFyre {
+		t.Fatalf("default backend = %q", got.Backend)
 	}
-	if starter.calls() != 0 {
-		t.Fatal("starter must not be called for L3")
+
+	saved, err := svc.SaveL3Settings(profile.L3Settings{ProxiFyrePath: `C:\\pf\\ProxiFyre.exe`, LogLevel: "Info"})
+	if err != nil {
+		t.Fatalf("SaveL3Settings: %v", err)
+	}
+	if saved.ProxiFyrePath != `C:\\pf\\ProxiFyre.exe` || saved.LogLevel != "Info" {
+		t.Fatalf("saved = %+v", saved)
+	}
+	if got := svc.GetL3Settings(); got.LogLevel != "Info" {
+		t.Fatalf("GetL3Settings = %+v", got)
+	}
+
+	p := mustSocks5(t, svc, "S")
+	a := mustL3App(t, svc, "l3app", `C:\\game.exe`, p.ID)
+	sess, err := svc.LaunchApp(a.ID)
+	if err != nil {
+		t.Fatalf("LaunchApp: %v", err)
+	}
+
+	if _, err := svc.SaveL3Settings(profile.L3Settings{ProxiFyrePath: `D:\\other\\ProxiFyre.exe`}); err == nil {
+		t.Fatal("changing ProxiFyrePath while L3 runs must be rejected")
+	}
+	if _, err := svc.SaveL3Settings(profile.L3Settings{ProxiFyrePath: `C:\\pf\\ProxiFyre.exe`, LogLevel: "Debug"}); err != nil {
+		t.Fatalf("same-path save must be allowed: %v", err)
+	}
+
+	if err := svc.RecoverL3Backup(); !errors.Is(err, l3.ErrBackupInUse) {
+		t.Fatalf("RecoverL3Backup while running = %v, want ErrBackupInUse", err)
+	}
+	if be.recoverCount() != 0 {
+		t.Fatal("backend.RecoverBackup must not be called while L3 runs")
+	}
+
+	rep := svc.GetL3Preflight()
+	if rep.Issues == nil {
+		t.Fatal("preflight issues must never be nil")
+	}
+	if rec.count("preflight") != 1 {
+		t.Fatalf("preflight passthrough calls = %d", rec.count("preflight"))
+	}
+	st := svc.GetL3Status()
+	if st.ActiveRules == nil {
+		t.Fatal("status active rules must never be nil")
+	}
+
+	if err := svc.StopSession(sess.ID); err != nil {
+		t.Fatalf("StopSession: %v", err)
+	}
+	if _, err := svc.SaveL3Settings(profile.L3Settings{ProxiFyrePath: `D:\\other\\ProxiFyre.exe`}); err != nil {
+		t.Fatalf("path change after stop: %v", err)
+	}
+	if err := svc.RecoverL3Backup(); err != nil {
+		t.Fatalf("RecoverL3Backup: %v", err)
+	}
+	if be.recoverCount() != 1 {
+		t.Fatalf("recover calls = %d want 1", be.recoverCount())
+	}
+}
+
+func TestL3RequiresLiveSocks5UDP(t *testing.T) {
+	newCase := func(t *testing.T, res *socksprobe.Result, probeErr error) (*app.Service, *profile.Store, *mockL3Backend, *fakeStarter, *l3Recorder, profile.ProxyProfile, profile.AppProfile) {
+		t.Helper()
+		rec := &l3Recorder{}
+		be := newMockL3(rec)
+		starter := &fakeStarter{onStart: func(jobrunner.LaunchConfig) { rec.add("start") }}
+		svc, st := newL3Svc(t, be, starter, func(ctx context.Context, cfg socksprobe.Config) (*socksprobe.Result, error) {
+			rec.add("probe")
+			return res, probeErr
+		})
+		p := mustSocks5(t, svc, "S")
+		a := mustL3App(t, svc, "l3app", `C:\\game.exe`, p.ID)
+		return svc, st, be, starter, rec, p, a
+	}
+
+	t.Run("unbound proxy rejected", func(t *testing.T) {
+		rec := &l3Recorder{}
+		be := newMockL3(rec)
+		starter := &fakeStarter{onStart: func(jobrunner.LaunchConfig) { rec.add("start") }}
+		svc, _ := newL3Svc(t, be, starter, okProber(rec))
+		defer svc.Shutdown(context.Background())
+
+		a, _ := svc.SaveApp(profile.AppProfile{Name: "l3app", ExePath: `C:\\game.exe`, Mode: profile.ModeL3})
+		if _, err := svc.LaunchApp(a.ID); err == nil {
+			t.Fatal("expected error for unbound L3 app")
+		}
+		if rec.count("probe") != 0 || be.applyCount() != 0 || starter.calls() != 0 {
+			t.Fatalf("nothing may run for an unbound app: %v", rec.snapshot())
+		}
+	})
+
+	t.Run("http proxy rejected without probing", func(t *testing.T) {
+		rec := &l3Recorder{}
+		be := newMockL3(rec)
+		starter := &fakeStarter{onStart: func(jobrunner.LaunchConfig) { rec.add("start") }}
+		svc, _ := newL3Svc(t, be, starter, okProber(rec))
+		defer svc.Shutdown(context.Background())
+
+		hp, _ := svc.SaveProxy(profile.ProxyProfile{Name: "H", Protocol: profile.ProtocolHTTP, Host: "127.0.0.1", Port: 8080})
+		a := mustL3App(t, svc, "l3app", `C:\\game.exe`, hp.ID)
+		_, err := svc.LaunchApp(a.ID)
+		if err == nil || !strings.Contains(strings.ToLower(err.Error()), "socks5") {
+			t.Fatalf("err = %v", err)
+		}
+		if rec.count("probe") != 0 || be.applyCount() != 0 || starter.calls() != 0 {
+			t.Fatalf("http node must not be probed or applied: %v", rec.snapshot())
+		}
+	})
+
+	t.Run("tcp unreachable keeps cached flag", func(t *testing.T) {
+		svc, st, be, starter, rec, p, a := newCase(t, &socksprobe.Result{TCPOK: false, Detail: "connect refused"}, nil)
+		defer svc.Shutdown(context.Background())
+
+		yes := true
+		saved, _ := svc.SaveProxy(p)
+		saved.UDPSupported = &yes
+		if _, err := svc.SaveProxy(saved); err != nil {
+			t.Fatalf("SaveProxy: %v", err)
+		}
+
+		if _, err := svc.LaunchApp(a.ID); err == nil {
+			t.Fatal("expected error when TCP handshake fails")
+		}
+		if be.applyCount() != 0 || starter.calls() != 0 {
+			t.Fatalf("backend/starter must not run: %v", rec.snapshot())
+		}
+		after, _ := st.GetProxy(p.ID)
+		if after.UDPSupported == nil || !*after.UDPSupported {
+			t.Fatalf("offline node must not be re-marked: %+v", after)
+		}
+	})
+
+	t.Run("udp unsupported blocks and writes back", func(t *testing.T) {
+		svc, st, be, starter, rec, p, a := newCase(t, &socksprobe.Result{TCPOK: true, UDPASSOCIATE: false, Detail: "command not supported"}, nil)
+		defer svc.Shutdown(context.Background())
+
+		_, err := svc.LaunchApp(a.ID)
+		if err == nil || !strings.Contains(err.Error(), "節點不支援 UDP") {
+			t.Fatalf("err = %v, want 節點不支援 UDP", err)
+		}
+		if be.applyCount() != 0 || starter.calls() != 0 {
+			t.Fatalf("backend/starter must not run: %v", rec.snapshot())
+		}
+		after, _ := st.GetProxy(p.ID)
+		if after.UDPSupported == nil || *after.UDPSupported {
+			t.Fatalf("UDPSupported must be written back as false: %+v", after)
+		}
+	})
+
+	t.Run("stale cached udp flag is not trusted", func(t *testing.T) {
+		svc, st, be, starter, rec, p, a := newCase(t, &socksprobe.Result{TCPOK: true, UDPASSOCIATE: false, Detail: "udp refused"}, nil)
+		defer svc.Shutdown(context.Background())
+
+		yes := true
+		saved, _ := svc.SaveProxy(p)
+		saved.UDPSupported = &yes
+		if _, err := svc.SaveProxy(saved); err != nil {
+			t.Fatalf("SaveProxy: %v", err)
+		}
+
+		_, err := svc.LaunchApp(a.ID)
+		if err == nil || !strings.Contains(err.Error(), "節點不支援 UDP") {
+			t.Fatalf("err = %v, want live probe to override the stale flag", err)
+		}
+		if rec.count("probe") != 1 {
+			t.Fatalf("a live probe must run on every launch, got %d", rec.count("probe"))
+		}
+		if be.applyCount() != 0 || starter.calls() != 0 {
+			t.Fatalf("backend/starter must not run: %v", rec.snapshot())
+		}
+		after, _ := st.GetProxy(p.ID)
+		if after.UDPSupported == nil || *after.UDPSupported {
+			t.Fatalf("stale flag must be corrected to false: %+v", after)
+		}
+	})
+
+	t.Run("prober error rejected", func(t *testing.T) {
+		svc, _, be, starter, _, _, a := newCase(t, nil, errors.New("probe boom"))
+		defer svc.Shutdown(context.Background())
+
+		if _, err := svc.LaunchApp(a.ID); err == nil {
+			t.Fatal("expected error when the prober fails")
+		}
+		if be.applyCount() != 0 || starter.calls() != 0 {
+			t.Fatal("backend/starter must not run")
+		}
+	})
+}
+
+func TestLaunchAppL3HappyPathAndLauncherPersistence(t *testing.T) {
+	rec := &l3Recorder{}
+	be := newMockL3(rec)
+	starter := &fakeStarter{onStart: func(jobrunner.LaunchConfig) { rec.add("start") }}
+	svc, _ := newL3Svc(t, be, starter, okProber(rec))
+	defer svc.Shutdown(context.Background())
+
+	if _, err := svc.SaveL3Settings(profile.L3Settings{LogLevel: "Info", BypassLAN: boolPtr(false)}); err != nil {
+		t.Fatalf("SaveL3Settings: %v", err)
+	}
+
+	p := mustSocks5(t, svc, "S")
+	a, err := svc.SaveApp(profile.AppProfile{
+		Name: "game", ExePath: `C:\\game.exe`, Args: []string{"--launch"},
+		WorkDir: `C:\\w`, ProxyID: p.ID, Mode: profile.ModeL3,
+		L3DirWhitelist: []string{`C:\\games`},
+		ExtraEnv:       map[string]string{"K": "V"},
+	})
+	if err != nil {
+		t.Fatalf("SaveApp: %v", err)
+	}
+
+	sess, err := svc.LaunchApp(a.ID)
+	if err != nil {
+		t.Fatalf("LaunchApp: %v", err)
+	}
+
+	if pi, ai, si := rec.indexOf("probe"), rec.indexOf("apply"), rec.indexOf("start"); !(pi >= 0 && pi < ai && ai < si) {
+		t.Fatalf("order must be probe → apply → start, got %v", rec.snapshot())
+	}
+
+	if sess.Mode != profile.ModeL3 || !sess.Running || sess.RootPID == 0 || sess.L3PID == 0 || sess.RuleOnly {
+		t.Fatalf("session = %+v", sess)
+	}
+	if strings.Contains(sess.ProxyDisplay, "s3cr3t") || strings.Contains(sess.ProxyName, "s3cr3t") {
+		t.Fatalf("credentials leaked: %+v", sess)
+	}
+	if sess.ProxyDisplay != "socks5://127.0.0.1:7897" {
+		t.Fatalf("ProxyDisplay = %q", sess.ProxyDisplay)
+	}
+
+	spec := be.lastSpec()
+	if len(spec.Rules) != 1 {
+		t.Fatalf("rules = %d want 1", len(spec.Rules))
+	}
+	r := spec.Rules[0]
+	if r.AppID != a.ID || r.ExePath != `C:\\game.exe` || len(r.DirWhitelist) != 1 || r.DirWhitelist[0] != `C:\\games` {
+		t.Fatalf("rule = %+v", r)
+	}
+	if r.ProxyHost != "127.0.0.1" || r.ProxyPort != 7897 || r.ProxyUsername != "u" || r.ProxyPassword != "s3cr3t" {
+		t.Fatalf("rule proxy = %+v", r)
+	}
+	if spec.BypassLAN || spec.LogLevel != "Info" {
+		t.Fatalf("spec = %+v", spec)
+	}
+
+	cfg := starter.last()
+	if !cfg.SkipEnvProxy || !cfg.SkipArgExpand || cfg.ProxyURL != "" || cfg.NoProxy != "" {
+		t.Fatalf("L3 launch must not inject proxy env: %+v", cfg)
+	}
+	if cfg.Dir != `C:\\w` || cfg.Env["K"] != "V" {
+		t.Fatalf("cfg = %+v", cfg)
+	}
+	if len(cfg.Command) != 2 || cfg.Command[1] != "--launch" {
+		t.Fatalf("command = %+v", cfg.Command)
+	}
+
+	// 遊戲啟動器自行退出：L3 規則必須持續生效。
+	h := starter.handle(0)
+	h.signalExit()
+	waitFor(t, func() bool { return h.closeCount() == 1 }, "target handle released")
+
+	for _, s := range svc.ListSessions() {
+		if s.ID == sess.ID && !s.Running {
+			t.Fatalf("L3 session must stay running after the launcher exits: %+v", s)
+		}
+	}
+	if be.stopCount() != 0 {
+		t.Fatalf("backend must not be stopped automatically (stop calls = %d)", be.stopCount())
+	}
+	if got := svc.GetL3Status(); !got.Running {
+		t.Fatal("L3 backend must still be running")
+	}
+}
+
+func boolPtr(b bool) *bool { return &b }
+
+func TestLaunchAppL3RollbackOnStarterFailure(t *testing.T) {
+	t.Run("single app rolls back to a stopped backend", func(t *testing.T) {
+		rec := &l3Recorder{}
+		be := newMockL3(rec)
+		starter := &fakeStarter{onStart: func(jobrunner.LaunchConfig) { rec.add("start") }}
+		svc, _ := newL3Svc(t, be, starter, okProber(rec))
+		defer svc.Shutdown(context.Background())
+
+		p := mustSocks5(t, svc, "S")
+		a := mustL3App(t, svc, "game", `C:\\game.exe`, p.ID)
+
+		starter.setErr(errors.New("spawn failed"))
+		if _, err := svc.LaunchApp(a.ID); err == nil {
+			t.Fatal("expected starter failure")
+		}
+		if be.stopCount() != 1 {
+			t.Fatalf("rollback must stop the backend, stop calls = %d", be.stopCount())
+		}
+		if got := len(svc.ListSessions()); got != 0 {
+			t.Fatalf("no session may remain, got %d", got)
+		}
+	})
+
+	t.Run("second app rolls back to the first rule set", func(t *testing.T) {
+		rec := &l3Recorder{}
+		be := newMockL3(rec)
+		starter := &fakeStarter{onStart: func(jobrunner.LaunchConfig) { rec.add("start") }}
+		svc, _ := newL3Svc(t, be, starter, okProber(rec))
+		defer svc.Shutdown(context.Background())
+
+		p := mustSocks5(t, svc, "S")
+		a1 := mustL3App(t, svc, "game1", `C:\\game1.exe`, p.ID)
+		a2 := mustL3App(t, svc, "game2", `C:\\game2.exe`, p.ID)
+
+		sess1, err := svc.LaunchApp(a1.ID)
+		if err != nil {
+			t.Fatalf("LaunchApp(a1): %v", err)
+		}
+
+		starter.setErr(errors.New("spawn failed"))
+		if _, err := svc.LaunchApp(a2.ID); err == nil {
+			t.Fatal("expected starter failure for the second app")
+		}
+
+		if be.stopCount() != 0 {
+			t.Fatalf("must not stop the backend while another rule is live (stop calls = %d)", be.stopCount())
+		}
+		spec := be.lastSpec()
+		if len(spec.Rules) != 1 || spec.Rules[0].AppID != a1.ID {
+			t.Fatalf("rollback must restore only the first rule, got %+v", spec.Rules)
+		}
+
+		for _, s := range svc.ListSessions() {
+			if s.ID == sess1.ID && !s.Running {
+				t.Fatal("the first L3 session must be unaffected")
+			}
+		}
+	})
+}
+
+func TestL3MultiAppRuleMergeAndIndependentStop(t *testing.T) {
+	rec := &l3Recorder{}
+	be := newMockL3(rec)
+	starter := &fakeStarter{onStart: func(jobrunner.LaunchConfig) { rec.add("start") }}
+	svc, _ := newL3Svc(t, be, starter, okProber(rec))
+	defer svc.Shutdown(context.Background())
+
+	p := mustSocks5(t, svc, "S")
+	a := mustL3App(t, svc, "gameA", `C:\\a.exe`, p.ID)
+	b := mustL3App(t, svc, "gameB", `C:\\b.exe`, p.ID)
+
+	sessA, err := svc.LaunchApp(a.ID)
+	if err != nil {
+		t.Fatalf("LaunchApp(A): %v", err)
+	}
+	sessB, err := svc.StartL3Rule(b.ID)
+	if err != nil {
+		t.Fatalf("StartL3Rule(B): %v", err)
+	}
+	if !sessB.RuleOnly || sessB.RootPID != 0 || sessB.L3PID == 0 || !sessB.Running || sessB.Mode != profile.ModeL3 {
+		t.Fatalf("rule-only session = %+v", sessB)
+	}
+	if starter.calls() != 1 {
+		t.Fatalf("StartL3Rule must not spawn the target exe (starter calls = %d)", starter.calls())
+	}
+
+	spec := be.lastSpec()
+	if len(spec.Rules) != 2 {
+		t.Fatalf("merged rules = %d want 2", len(spec.Rules))
+	}
+
+	if _, err := svc.LaunchApp(a.ID); err == nil {
+		t.Fatal("duplicate L3 launch for the same app must be rejected")
+	}
+
+	if err := svc.StopSession(sessA.ID); err != nil {
+		t.Fatalf("StopSession(A): %v", err)
+	}
+	spec = be.lastSpec()
+	if len(spec.Rules) != 1 || spec.Rules[0].AppID != b.ID {
+		t.Fatalf("remaining rules = %+v", spec.Rules)
+	}
+	if be.stopCount() != 0 {
+		t.Fatalf("backend must be hot-updated, not stopped (stop calls = %d)", be.stopCount())
+	}
+
+	if err := svc.StopSession(sessB.ID); err != nil {
+		t.Fatalf("StopSession(B): %v", err)
+	}
+	if be.stopCount() != 1 {
+		t.Fatalf("last rule must stop the backend, stop calls = %d", be.stopCount())
+	}
+	if err := svc.StopSession(sessB.ID); err != nil {
+		t.Fatalf("StopSession must be idempotent: %v", err)
+	}
+}
+
+func TestStartL3RuleRejectsNonL3App(t *testing.T) {
+	rec := &l3Recorder{}
+	be := newMockL3(rec)
+	starter := &fakeStarter{}
+	svc, _ := newL3Svc(t, be, starter, okProber(rec))
+	defer svc.Shutdown(context.Background())
+
+	p := mustSocks5(t, svc, "S")
+	a, _ := svc.SaveApp(profile.AppProfile{Name: "l1app", ExePath: `C:\\a.exe`, ProxyID: p.ID, Mode: profile.ModeL1})
+	if _, err := svc.StartL3Rule(a.ID); err == nil {
+		t.Fatal("StartL3Rule must reject a non-L3 app")
+	}
+	if _, err := svc.StartL3Rule("missing"); err == nil {
+		t.Fatal("StartL3Rule must reject an unknown app")
+	}
+	if be.applyCount() != 0 || starter.calls() != 0 {
+		t.Fatal("nothing may run for a rejected StartL3Rule")
+	}
+}
+
+func TestDeleteAppBlockedWhileL3Running(t *testing.T) {
+	rec := &l3Recorder{}
+	be := newMockL3(rec)
+	starter := &fakeStarter{}
+	svc, _ := newL3Svc(t, be, starter, okProber(rec))
+	defer svc.Shutdown(context.Background())
+
+	p := mustSocks5(t, svc, "S")
+	a := mustL3App(t, svc, "game", `C:\\game.exe`, p.ID)
+	sess, err := svc.StartL3Rule(a.ID)
+	if err != nil {
+		t.Fatalf("StartL3Rule: %v", err)
+	}
+
+	if err := svc.DeleteApp(a.ID); err == nil {
+		t.Fatal("DeleteApp must be rejected while an L3 session is running")
+	}
+	if err := svc.StopSession(sess.ID); err != nil {
+		t.Fatalf("StopSession: %v", err)
+	}
+	if err := svc.DeleteApp(a.ID); err != nil {
+		t.Fatalf("DeleteApp after stop: %v", err)
+	}
+}
+
+func TestStopAllL3AndShutdown(t *testing.T) {
+	t.Run("stop all", func(t *testing.T) {
+		rec := &l3Recorder{}
+		be := newMockL3(rec)
+		starter := &fakeStarter{}
+		svc, _ := newL3Svc(t, be, starter, okProber(rec))
+		defer svc.Shutdown(context.Background())
+
+		p := mustSocks5(t, svc, "S")
+		a := mustL3App(t, svc, "gameA", `C:\\a.exe`, p.ID)
+		b := mustL3App(t, svc, "gameB", `C:\\b.exe`, p.ID)
+		if _, err := svc.LaunchApp(a.ID); err != nil {
+			t.Fatalf("LaunchApp(A): %v", err)
+		}
+		if _, err := svc.LaunchApp(b.ID); err != nil {
+			t.Fatalf("LaunchApp(B): %v", err)
+		}
+
+		n, err := svc.StopAllL3()
+		if err != nil {
+			t.Fatalf("StopAllL3: %v", err)
+		}
+		if n != 2 {
+			t.Fatalf("stopped = %d want 2", n)
+		}
+		if be.stopCount() != 1 {
+			t.Fatalf("stop calls = %d want 1", be.stopCount())
+		}
+		for _, s := range svc.ListSessions() {
+			if s.Running {
+				t.Fatalf("session still running: %+v", s)
+			}
+		}
+		for i := 0; i < 2; i++ {
+			if got := starter.handle(i).closeCount(); got != 1 {
+				t.Fatalf("handle[%d] closes = %d want 1", i, got)
+			}
+		}
+	})
+
+	t.Run("shutdown stops the backend", func(t *testing.T) {
+		rec := &l3Recorder{}
+		be := newMockL3(rec)
+		starter := &fakeStarter{}
+		svc, _ := newL3Svc(t, be, starter, okProber(rec))
+
+		p := mustSocks5(t, svc, "S")
+		a := mustL3App(t, svc, "gameA", `C:\\a.exe`, p.ID)
+		if _, err := svc.LaunchApp(a.ID); err != nil {
+			t.Fatalf("LaunchApp: %v", err)
+		}
+
+		done := make(chan struct{})
+		go func() {
+			svc.Shutdown(context.Background())
+			svc.Shutdown(context.Background())
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Shutdown did not converge")
+		}
+
+		if be.stopCount() != 1 {
+			t.Fatalf("stop calls = %d want 1", be.stopCount())
+		}
+		if got := starter.handle(0).closeCount(); got != 1 {
+			t.Fatalf("handle closes = %d want 1", got)
+		}
+		if _, err := svc.LaunchApp(a.ID); err == nil {
+			t.Fatal("LaunchApp after shutdown must fail")
+		}
+	})
+}
+
+func TestL3HotUpdateKeepsSessionPIDsInSync(t *testing.T) {
+	rec := &l3Recorder{}
+	be := newMockL3(rec)
+	starter := &fakeStarter{}
+	svc, _ := newL3Svc(t, be, starter, okProber(rec))
+	defer svc.Shutdown(context.Background())
+
+	p := mustSocks5(t, svc, "S")
+	a := mustL3App(t, svc, "gameA", `C:\\a.exe`, p.ID)
+	b := mustL3App(t, svc, "gameB", `C:\\b.exe`, p.ID)
+
+	if _, err := svc.LaunchApp(a.ID); err != nil {
+		t.Fatalf("LaunchApp(A): %v", err)
+	}
+	if _, err := svc.StartL3Rule(b.ID); err != nil {
+		t.Fatalf("StartL3Rule(B): %v", err)
+	}
+
+	assertSynced := func(what string) uint32 {
+		t.Helper()
+		latest := svc.GetL3Status().PID
+		if latest == 0 {
+			t.Fatalf("%s: backend PID must be non-zero", what)
+		}
+		for _, s := range svc.ListSessions() {
+			if s.Running && s.Mode == profile.ModeL3 && s.L3PID != latest {
+				t.Fatalf("%s: session %s L3PID = %d, want %d", what, s.ID, s.L3PID, latest)
+			}
+		}
+		return latest
+	}
+
+	first := assertSynced("after second app hot update")
+	if first != 4002 {
+		t.Fatalf("expected the hot update to restart the backend (pid = %d, want 4002)", first)
+	}
+
+	// 停止其中一個 App 會再次熱更新：存活會話的 PID 必須跟著前進。
+	sessA := ""
+	for _, s := range svc.ListSessions() {
+		if s.AppID == a.ID {
+			sessA = s.ID
+		}
+	}
+	if sessA == "" {
+		t.Fatal("session for app A not found")
+	}
+	if err := svc.StopSession(sessA); err != nil {
+		t.Fatalf("StopSession(A): %v", err)
+	}
+	second := assertSynced("after stop hot update")
+	if second != 4003 {
+		t.Fatalf("pid after stop = %d, want 4003", second)
+	}
+}
+
+func TestStopL3SessionMarksRemainingExitedWhenBackendDies(t *testing.T) {
+	rec := &l3Recorder{}
+	be := newMockL3(rec)
+	starter := &fakeStarter{}
+	svc, _ := newL3Svc(t, be, starter, okProber(rec))
+	defer svc.Shutdown(context.Background())
+
+	p := mustSocks5(t, svc, "S")
+	a := mustL3App(t, svc, "gameA", `C:\\a.exe`, p.ID)
+	b := mustL3App(t, svc, "gameB", `C:\\b.exe`, p.ID)
+
+	sessA, err := svc.LaunchApp(a.ID)
+	if err != nil {
+		t.Fatalf("LaunchApp(A): %v", err)
+	}
+	sessB, err := svc.LaunchApp(b.ID)
+	if err != nil {
+		t.Fatalf("LaunchApp(B): %v", err)
+	}
+
+	// 熱更新剩餘規則失敗，且真實後端此時已還原備份並停止。
+	be.setApplyFailure(errors.New("relaunch failed"), true)
+	if err := svc.StopSession(sessA.ID); err == nil {
+		t.Fatal("expected the failed hot update to be reported")
+	}
+	if svc.GetL3Status().Running {
+		t.Fatal("test precondition: backend must be stopped")
+	}
+
+	for _, s := range svc.ListSessions() {
+		if s.ID == sessB.ID {
+			if s.Running || s.ExitedAt == nil {
+				t.Fatalf("remaining session must be marked exited: %+v", s)
+			}
+		}
+	}
+	if got := starter.handle(1).closeCount(); got != 1 {
+		t.Fatalf("remaining target handle closes = %d want 1", got)
+	}
+	if got := starter.handle(0).closeCount(); got != 1 {
+		t.Fatalf("stopped target handle closes = %d want 1", got)
 	}
 }
 
@@ -901,5 +1718,264 @@ func TestRequestQuit(t *testing.T) {
 	defer svc2.Shutdown(context.Background())
 	if err := svc2.RequestQuit(); err == nil {
 		t.Fatal("expected error when no quitter is configured")
+	}
+}
+
+func TestL3UnexpectedBackendCrashReconcilesSessions(t *testing.T) {
+	rec := &l3Recorder{}
+	be := newMockL3(rec)
+	starter := &fakeStarter{}
+	svc, _ := newL3Svc(t, be, starter, okProber(rec))
+	defer svc.Shutdown(context.Background())
+
+	p := mustSocks5(t, svc, "S")
+	a1 := mustL3App(t, svc, "l3a", `C:\a.exe`, p.ID)
+	a2 := mustL3App(t, svc, "l3b", `C:\b.exe`, p.ID)
+
+	if _, err := svc.LaunchApp(a1.ID); err != nil {
+		t.Fatalf("LaunchApp: %v", err)
+	}
+	if _, err := svc.StartL3Rule(a2.ID); err != nil {
+		t.Fatalf("StartL3Rule: %v", err)
+	}
+
+	be.mu.Lock()
+	be.running = false
+	be.mu.Unlock()
+
+	sessions := svc.ListSessions()
+	if len(sessions) != 2 {
+		t.Fatalf("expected 2 sessions, got %d", len(sessions))
+	}
+	for _, s := range sessions {
+		if s.Running || s.ExitedAt == nil {
+			t.Fatalf("session %s must be reconciled to exited, got %+v", s.ID, s)
+		}
+	}
+	if starter.handle(0).closeCount() == 0 {
+		t.Fatalf("target process handle must be closed after reconcile")
+	}
+
+	if err := svc.DeleteApp(a1.ID); err != nil {
+		t.Fatalf("DeleteApp after crash: %v", err)
+	}
+	if _, err := svc.SaveL3Settings(profile.L3Settings{ProxiFyrePath: `C:\pf\ProxiFyre.exe`}); err != nil {
+		t.Fatalf("SaveL3Settings after crash: %v", err)
+	}
+	// 後端仍處於崩潰後的未運行狀態：此時必須可以還原殘留備份。
+	if err := svc.RecoverL3Backup(); err != nil {
+		t.Fatalf("RecoverL3Backup after crash: %v", err)
+	}
+	if _, err := svc.StartL3Rule(a2.ID); err != nil {
+		t.Fatalf("relaunch after crash: %v", err)
+	}
+}
+
+// ---------------------------------------------------------------- L3 安裝／卸載／提權重啟
+
+type fakeInstaller struct {
+	mu sync.Mutex
+
+	state     l3.InstallState
+	installs  []l3.InstallOptions
+	uninstall []bool
+	installErr error
+	uninstallErr error
+	block     chan struct{}
+	// entered 在 Install 真正卡住前關閉，讓測試 100% 確定性地等待背景 goroutine 取得安裝鎖。
+	entered   chan struct{}
+	enterOnce sync.Once
+}
+
+func (f *fakeInstaller) Inspect(ctx context.Context) l3.InstallState {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.state
+}
+
+func (f *fakeInstaller) Install(ctx context.Context, opts l3.InstallOptions) (*l3.InstallResult, error) {
+	f.mu.Lock()
+	f.installs = append(f.installs, opts)
+	err := f.installErr
+	block := f.block
+	f.mu.Unlock()
+	if f.entered != nil {
+		f.enterOnce.Do(func() { close(f.entered) })
+	}
+	if block != nil {
+		<-block
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &l3.InstallResult{Version: "v1.2.3", InstallerPath: "ProxiFyre-win-x64-setup.exe"}, nil
+}
+
+func (f *fakeInstaller) Uninstall(ctx context.Context, includeDriver bool) (*l3.UninstallResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.uninstall = append(f.uninstall, includeDriver)
+	if f.uninstallErr != nil {
+		return nil, f.uninstallErr
+	}
+	return &l3.UninstallResult{ProxiFyreRemoved: true}, nil
+}
+
+func newInstallService(t *testing.T, inst *fakeInstaller, backend *mockL3Backend, relaunch func([]string) error, quit func(context.Context)) *app.Service {
+	t.Helper()
+	svc, err := app.NewService(newStore(t), app.Options{
+		L3Backend:        backend,
+		L3Installer:      inst,
+		RelaunchElevated: relaunch,
+		Quitter:          quit,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	return svc
+}
+
+func TestInstallL3AutoElevatesAndQuits(t *testing.T) {
+	inst := &fakeInstaller{}
+	backend := newMockL3(&l3Recorder{})
+	var relaunchArgs []string
+	quit := 0
+	svc := newInstallService(t, inst, backend, func(a []string) error { relaunchArgs = a; return nil }, func(context.Context) { quit++ })
+
+	res, err := svc.InstallL3(app.L3InstallRequest{Source: "github", AutoElevate: true})
+	if err != nil {
+		t.Fatalf("InstallL3: %v", err)
+	}
+	if !res.RestartingAsAdmin || quit != 1 {
+		t.Fatalf("expected relaunch + quit, got %+v quit=%d", res, quit)
+	}
+	if len(relaunchArgs) != 4 || relaunchArgs[0] != "--wait-pid" || relaunchArgs[2] != "--view" || relaunchArgs[3] != "l3" {
+		t.Fatalf("unexpected relaunch args: %v", relaunchArgs)
+	}
+}
+
+func TestInstallL3ElevationCancelledKeepsInstallSuccess(t *testing.T) {
+	inst := &fakeInstaller{}
+	backend := newMockL3(&l3Recorder{})
+	quit := 0
+	svc := newInstallService(t, inst, backend, func([]string) error { return l3.ErrElevationCancelled }, func(context.Context) { quit++ })
+
+	res, err := svc.InstallL3(app.L3InstallRequest{Source: "github", AutoElevate: true})
+	if err != nil {
+		t.Fatalf("install must still succeed: %v", err)
+	}
+	if res.RestartingAsAdmin {
+		t.Fatal("must not report restarting as admin")
+	}
+	if res.ElevateError == "" {
+		t.Fatal("expected elevate error detail")
+	}
+	if quit != 0 {
+		t.Fatal("UAC cancel must never quit the current instance")
+	}
+}
+
+func TestInstallL3ConcurrentBusyProtection(t *testing.T) {
+	block := make(chan struct{})
+	entered := make(chan struct{})
+	inst := &fakeInstaller{block: block, entered: entered}
+	backend := newMockL3(&l3Recorder{})
+	svc := newInstallService(t, inst, backend, func([]string) error { return nil }, func(context.Context) {})
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := svc.InstallL3(app.L3InstallRequest{Source: "github"})
+		done <- err
+	}()
+
+	// 確定性同步：背景 goroutine 已進入 Install 並持有安裝鎖，零忙等。
+	<-entered
+
+	if _, err := svc.InstallL3(app.L3InstallRequest{Source: "github"}); !errors.Is(err, l3.ErrInstallBusy) {
+		t.Fatalf("err = %v, want l3.ErrInstallBusy", err)
+	}
+	if !svc.GetL3InstallState().Busy {
+		t.Fatal("Busy must be true while an install is running")
+	}
+
+	close(block)
+	if err := <-done; err != nil {
+		t.Fatalf("first install: %v", err)
+	}
+	if svc.GetL3InstallState().Busy {
+		t.Fatal("Busy must be cleared after the install finishes")
+	}
+}
+
+func TestUninstallL3StopsBackendAndClearsPath(t *testing.T) {
+	inst := &fakeInstaller{}
+	rec := &l3Recorder{}
+	backend := newMockL3(rec)
+	svc := newInstallService(t, inst, backend, func([]string) error { return nil }, func(context.Context) {})
+
+	if _, err := svc.SaveL3Settings(profile.L3Settings{ProxiFyrePath: filepath.Join(t.TempDir(), "gone.exe")}); err != nil {
+		t.Fatalf("SaveL3Settings: %v", err)
+	}
+	res, err := svc.UninstallL3(true)
+	if err != nil {
+		t.Fatalf("UninstallL3: %v", err)
+	}
+	if !res.ProxiFyreRemoved {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if rec.count("stop") == 0 {
+		t.Fatal("L3 must be stopped before uninstall")
+	}
+	if len(inst.uninstall) != 1 || !inst.uninstall[0] {
+		t.Fatalf("includeDriver not forwarded: %v", inst.uninstall)
+	}
+	if got := svc.GetL3Settings().ProxiFyrePath; got != "" {
+		t.Fatalf("stale ProxiFyrePath must be cleared, got %q", got)
+	}
+}
+
+func TestRestartAsAdminValidation(t *testing.T) {
+	backend := newMockL3(&l3Recorder{})
+	called := false
+	svc := newInstallService(t, &fakeInstaller{}, backend, func([]string) error { called = true; return nil }, func(context.Context) {})
+
+	if err := svc.RestartAsAdmin("../../evil"); err == nil {
+		t.Fatal("expected view whitelist rejection")
+	}
+	if called {
+		t.Fatal("relaunch must not run for a rejected view")
+	}
+
+	backend.preflight = l3.PreflightReport{IsAdmin: true}
+	if err := svc.RestartAsAdmin("l3"); !errors.Is(err, l3.ErrAlreadyAdmin) {
+		t.Fatalf("err = %v, want ErrAlreadyAdmin", err)
+	}
+}
+
+func TestGetL3InstallStateForwardsBusy(t *testing.T) {
+	block := make(chan struct{})
+	entered := make(chan struct{})
+	inst := &fakeInstaller{block: block, entered: entered, state: l3.InstallState{ProxiFyreInstalled: true}}
+	backend := newMockL3(&l3Recorder{})
+	svc := newInstallService(t, inst, backend, func([]string) error { return nil }, func(context.Context) {})
+
+	done := make(chan struct{})
+	go func() {
+		_, _ = svc.InstallL3(app.L3InstallRequest{Source: "github"})
+		close(done)
+	}()
+
+	<-entered
+	if !svc.GetL3InstallState().Busy {
+		t.Fatal("expected Busy=true while installing")
+	}
+
+	close(block)
+	<-done
+	if svc.GetL3InstallState().Busy {
+		t.Fatal("Busy must be false after the install finishes")
+	}
+	if !svc.GetL3InstallState().ProxiFyreInstalled {
+		t.Fatal("state must be forwarded from installer")
 	}
 }
