@@ -127,6 +127,7 @@ export namespace app {
 	    duration_sec: number;
 	    poll_ms: number;
 	    include_loopback_bypass: boolean;
+	    manual_stop: boolean;
 	    injection_mode: string;
 	    extra_args: string[];
 	
@@ -141,6 +142,7 @@ export namespace app {
 	        this.duration_sec = source["duration_sec"];
 	        this.poll_ms = source["poll_ms"];
 	        this.include_loopback_bypass = source["include_loopback_bypass"];
+	        this.manual_stop = source["manual_stop"];
 	        this.injection_mode = source["injection_mode"];
 	        this.extra_args = source["extra_args"];
 	    }

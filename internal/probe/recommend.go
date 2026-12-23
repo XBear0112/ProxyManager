@@ -82,8 +82,9 @@ func BuildRecommendation(rep *Report) Recommendation {
 
 	case rep.Verdict == VerdictSystemProxyOnly:
 		rec.Mode = "SYSTEM"
-		rec.Summary = "此軟體只跟隨 Windows 系統代理：使用原生啟動（SYSTEM）即可。"
+		rec.Summary = "觀測視窗內僅跟隨 Windows 系統代理：冷啟動階段可使用原生啟動（SYSTEM）。"
 		rec.Notes = append(rec.Notes, "原生啟動免綁定節點、免設環境變數與參數，跟隨 Windows 系統代理開關運作。")
+		rec.Notes = append(rec.Notes, "注意：探測結論僅反映觀測視窗內實際觸發的連線。若登入／OAuth／更新等環節由底層原生庫（如 libcurl、gRPC 或子進程）執行，仍可能忽略系統代理而直連；建議勾選「互動探測（手動停止）」於視窗內實際完成登入後再判斷，若實測仍直連請改用 L1 或 L3（並將程式目錄加入白名單）。")
 
 	case rep.Verdict == VerdictDirectBypass || rep.Verdict == VerdictMixedBypass:
 		rec.Mode = "L3"

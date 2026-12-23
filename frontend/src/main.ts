@@ -31,7 +31,7 @@ const state = {
   l3Form: { path: "", bypassLan: true, logLevel: "Error", dirty: false },
   // The probe form lives in state so re-rendering (view switch, probe start,
   // background poll) never resets what the user already typed.
-  probeForm: { appId: "", cmd: "", dur: "3", poll: "50", loopback: false, injectionMode: "auto", extraArgs: "" },
+  probeForm: { appId: "", cmd: "", dur: "3", poll: "50", loopback: false, manualStop: false, injectionMode: "auto", extraArgs: "" },
   // lastProbedAppId 記錄最近一次成功探測所對應的已儲存軟體（自訂命令探測為空字串），
   // 供探測結果頁的「當前設定檢查」與一鍵套用使用。
   lastProbedAppId: "",
@@ -486,19 +486,23 @@ function renderApps(host: HTMLElement): void {
       });
     }
     probeBtn.addEventListener("click", async () => {
+      if (state.probeRunning) {
+        state.view = "probe";
+        await refreshHistory();
+        render();
+        toast("已有探測進行中，請等待完成或先停止", "info");
+        return;
+      }
       // One click: prefill a clean probe form for this app and start probing.
       state.probeForm.appId = a.id;
       state.probeForm.extraArgs = "";
+      state.probeForm.manualStop = false;
       // 一鍵探測一律走自動逐級探測：先測環境變數／系統代理，必要時自動遞增 --proxy-server，
       // 避免「只讀啟動參數的軟體」被單輪 env_only 誤判為直連。
       state.probeForm.injectionMode = "auto";
       state.view = "probe";
       await refreshHistory();
       render();
-      if (state.probeRunning) {
-        toast("已有探測進行中，請等待完成或先取消", "info");
-        return;
-      }
       toast("開始探測 " + a.name + "…", "info");
       await runProbe();
     });
@@ -837,9 +841,10 @@ async function runProbe(): Promise<void> {
   const req = new app.ProbeRequest({
     app_id: pf.appId,
     command: command,
-    duration_sec: Number(pf.dur) || 0,
+    duration_sec: pf.manualStop ? 0 : Number(pf.dur) || 0,
     poll_ms: Number(pf.poll) || 0,
     include_loopback_bypass: pf.loopback,
+    manual_stop: pf.manualStop,
     injection_mode: pf.injectionMode,
     extra_args: splitArgs(pf.extraArgs).filter((s) => s.length > 0),
   });
@@ -1102,10 +1107,16 @@ function renderProbe(host: HTMLElement): void {
   const extra = input("text", pf.extraArgs, "--proxy-server={{PROXY_URL}}");
   const loop = el("input", { type: "checkbox" });
   loop.checked = pf.loopback;
-  const start = el("button", { class: "btn primary" }, state.probeRunning ? "探測中…" : "開始探測");
-  const cancel = el("button", { class: "btn" }, "取消");
+  const manualStopCb = el("input", { type: "checkbox" });
+  manualStopCb.checked = pf.manualStop;
+  const start = el("button", { class: "btn primary" }, state.probeRunning ? (pf.manualStop ? "互動探測中…" : "探測中…") : "開始探測");
+  const stopBtn = el(
+    "button",
+    { class: state.probeRunning && pf.manualStop ? "btn primary" : "btn" },
+    state.probeRunning && pf.manualStop ? "停止並產出報告" : "取消",
+  );
   start.disabled = state.probeRunning;
-  cancel.disabled = !state.probeRunning;
+  stopBtn.disabled = !state.probeRunning;
 
   const sync = (): void => {
     pf.appId = appSel.value;
@@ -1113,14 +1124,17 @@ function renderProbe(host: HTMLElement): void {
     pf.dur = dur.value;
     pf.poll = poll.value;
     pf.loopback = loop.checked;
+    pf.manualStop = manualStopCb.checked;
     pf.injectionMode = injectSel.value;
     pf.extraArgs = extra.value;
+    dur.disabled = state.probeRunning || pf.manualStop;
   };
   for (const c of [appSel, cmd, dur, poll]) {
     c.addEventListener("input", sync);
     c.addEventListener("change", sync);
     c.disabled = state.probeRunning;
   }
+  dur.disabled = state.probeRunning || pf.manualStop;
   injectSel.addEventListener("input", sync);
   injectSel.addEventListener("change", sync);
   injectSel.disabled = state.probeRunning;
@@ -1129,6 +1143,8 @@ function renderProbe(host: HTMLElement): void {
   extra.disabled = state.probeRunning;
   loop.addEventListener("change", sync);
   loop.disabled = state.probeRunning;
+  manualStopCb.addEventListener("change", sync);
+  manualStopCb.disabled = state.probeRunning;
 
   // Convenience: an arg_only probe needs {{PROXY_URL}} somewhere, so prefill it
   // when neither the extra args nor the selected app already carry it.
@@ -1155,9 +1171,18 @@ function renderProbe(host: HTMLElement): void {
     el(
       "div",
       { class: "row" },
-      field("探測秒數", dur, "0 = 預設 3 秒，上限 60"),
+      field("探測秒數", dur, "0 = 預設 3 秒，上限 60（勾選互動探測時停用）"),
       field("輪詢間隔 (ms)", poll, "0 = 預設 50ms，範圍 10–1000"),
       field("　", el("label", { class: "check" }, loop, "將非探測的 loopback 連線視為繞過")),
+    ),
+    el(
+      "div",
+      { class: "row" },
+      field(
+        "互動探測",
+        el("label", { class: "check" }, manualStopCb, "不限秒數，於目標內完成登入／操作後再點「停止並產出報告」"),
+        "互動模式單輪執行（保留既有 {{PROXY_URL}} 參數；無參數時測環境變數與系統代理），並同時監控 IPv4 與 IPv6 繞過",
+      ),
     ),
     el(
       "div",
@@ -1165,7 +1190,7 @@ function renderProbe(host: HTMLElement): void {
       field("注入模式", injectSel, "決定探測代理只透過環境變數、只透過啟動參數，或兩者皆提供"),
       field("額外探測參數", extra, "空白分隔，僅本次探測附加，不修改軟體設定"),
     ),
-    el("div", { class: "inline" }, start, cancel),
+    el("div", { class: "inline" }, start, stopBtn),
   );
 
   start.addEventListener("click", () => {
@@ -1173,12 +1198,19 @@ function renderProbe(host: HTMLElement): void {
     void runProbe();
   });
 
-  cancel.addEventListener("click", async () => {
+  stopBtn.addEventListener("click", async () => {
     try {
       const cancelled = await Service.CancelBypassProbe();
-      toast(cancelled ? "已送出取消要求" : "目前沒有進行中的探測", cancelled ? "ok" : "info");
+      toast(
+        cancelled
+          ? pf.manualStop
+            ? "已結束互動探測，正在產出報告…"
+            : "已送出取消要求"
+          : "目前沒有進行中的探測",
+        cancelled ? "ok" : "info",
+      );
     } catch (e) {
-      toast("取消失敗：" + errText(e), "err");
+      toast((pf.manualStop ? "停止互動探測失敗：" : "取消失敗：") + errText(e), "err");
     }
   });
 
@@ -1191,15 +1223,6 @@ function renderProbe(host: HTMLElement): void {
       el("div", { class: "v-sub" }, "建議層級：" + r.recommended_level + "　·　Root PID " + r.root_pid + "　·　探測埠 " + r.probe_port),
       el("div", { class: "inline" }, levelTag(r.recommended_level), el("span", { class: "tag sys" }, mechanismLabel(r.proxy_mechanism))),
     ];
-    if (r.verdict === "SYSTEM_PROXY_ONLY") {
-      bannerParts.push(
-        el(
-          "div",
-          { class: "v-hint" },
-          "目標默認跟隨 Windows 系統代理，且未偵測到直連或 UDP 繞過；若本機維持系統代理開啟，無需修改環境變數或啟動參數（可在軟體清單設為「原生啟動」）。僅在你想關閉系統代理，或為此軟體單獨指定不同代理節點時，才需測試 --proxy-server={{PROXY_URL}} 或升級 L3。",
-        ),
-      );
-    }
     host.append(el("div", { class: "verdict " + verdictClass(r.verdict) }, ...bannerParts));
 
     // 推薦配置卡片與逐級步驟時間線：插在判決橫幅之後、Proxy Hits 之前。

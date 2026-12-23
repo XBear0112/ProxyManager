@@ -1423,3 +1423,140 @@ func TestResolveInjectionMode_Auto(t *testing.T) {
 	}
 }
 
+func TestRun_ManualStopRejectsUncancellableContext(t *testing.T) {
+	_, err := Run(context.Background(), RunConfig{
+		Command:    helperCommand(),
+		ManualStop: true,
+	})
+	if err == nil || !strings.Contains(err.Error(), "cancellable context") {
+		t.Fatalf("expected cancellable context error, got %v", err)
+	}
+}
+
+func TestRun_ManualStopWaitsUntilCancelAndReturnsReport(t *testing.T) {
+	httpPort := newMockHTTPServer(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan struct{})
+	var (
+		rep *Report
+		err error
+	)
+	go func() {
+		defer close(done)
+		rep, err = Run(ctx, RunConfig{
+			Command:             helperCommand(),
+			Env:                 helperEnv("proxied-http", httpPort, 0),
+			Duration:            50 * time.Millisecond, // ManualStop 必須忽略短 Duration。
+			PollInterval:        30 * time.Millisecond,
+			ManualStop:          true,
+			InjectionMode:       InjectAuto,
+			SystemProxyOverride: &SystemProxyStatus{},
+		})
+	}()
+
+	// 超過 Duration (50ms) 後仍不得自動結束，必須等使用者手動取消。
+	select {
+	case <-done:
+		t.Fatalf("manual_stop probe exited before cancel (err=%v rep=%+v)", err, rep)
+	case <-time.After(350 * time.Millisecond):
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("manual_stop probe did not return after cancel")
+	}
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if rep == nil || rep.Verdict != VerdictProxiedOnly {
+		t.Fatalf("expected PROXIED_ONLY report, got %+v", rep)
+	}
+	if rep.InjectionMode != InjectEnvOnly {
+		t.Fatalf("expected effective mode %q, got %q", InjectEnvOnly, rep.InjectionMode)
+	}
+	if len(rep.Steps) != 1 || !strings.Contains(rep.Steps[0].Label, "互動探測") {
+		t.Fatalf("expected interactive step label, got %+v", rep.Steps)
+	}
+	if !processTerminated(rep.RootPID) {
+		t.Fatalf("root pid %d leaked after manual_stop probe finished", rep.RootPID)
+	}
+}
+
+func TestRun_ManualStopAutoPreservesPlaceholderArgs(t *testing.T) {
+	httpPort := newMockHTTPServer(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cmd := append(helperCommand(), "--", "--proxy-server="+ProxyURLPlaceholder)
+	done := make(chan struct{})
+	var (
+		rep *Report
+		err error
+	)
+	go func() {
+		defer close(done)
+		rep, err = Run(ctx, RunConfig{
+			Command:             cmd,
+			Env:                 helperEnv("arg-proxy", httpPort, 0),
+			PollInterval:        30 * time.Millisecond,
+			ManualStop:          true,
+			InjectionMode:       InjectAuto,
+			SystemProxyOverride: &SystemProxyStatus{},
+		})
+	}()
+
+	time.Sleep(450 * time.Millisecond)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("manual_stop arg probe did not return after cancel")
+	}
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if rep == nil || rep.Verdict != VerdictProxiedOnly || rep.InjectionMode != InjectEnvAndArg {
+		t.Fatalf("expected PROXIED_ONLY via %q, got verdict=%v mode=%v", InjectEnvAndArg, rep.Verdict, rep.InjectionMode)
+	}
+	if !processTerminated(rep.RootPID) {
+		t.Fatalf("root pid %d leaked after manual_stop arg probe", rep.RootPID)
+	}
+}
+
+func TestClassify_IPv6DirectBypassAndLoopback(t *testing.T) {
+	// 公網 IPv6 直連必須判定為 DIRECT_BYPASS。
+	cls := Classify(nil, []nettable.TCPEntry{
+		{PID: 42, LocalAddr: "::1", LocalPort: 50000, RemoteAddr: "2404:6800:4005:81b::200e", RemotePort: 443},
+	}, nil, 18080, ClassifyOptions{InjectionMode: InjectEnvOnly})
+	if cls.Verdict != VerdictDirectBypass || cls.RecommendedLevel != LevelL3 || len(cls.BypassTCP) != 1 {
+		t.Fatalf("ipv6 direct bypass misclassified: %+v", cls)
+	}
+
+	// ::1 loopback 預設不計入繞過，開啟 IncludeLoopbackBypass 後才計入。
+	clsLoop := Classify(nil, []nettable.TCPEntry{
+		{PID: 42, LocalAddr: "::1", LocalPort: 50001, RemoteAddr: "::1", RemotePort: 9999},
+	}, nil, 18080, ClassifyOptions{InjectionMode: InjectEnvOnly})
+	if clsLoop.Verdict != VerdictNoNetwork {
+		t.Fatalf("ipv6 loopback should be ignored by default, got %+v", clsLoop)
+	}
+	clsLoopBypass := Classify(nil, []nettable.TCPEntry{
+		{PID: 42, LocalAddr: "::1", LocalPort: 50001, RemoteAddr: "::1", RemotePort: 9999},
+	}, nil, 18080, ClassifyOptions{InjectionMode: InjectEnvOnly, TreatLoopbackNonProbeAsBypass: true})
+	if clsLoopBypass.Verdict != VerdictDirectBypass {
+		t.Fatalf("ipv6 loopback should count as bypass when enabled, got %+v", clsLoopBypass)
+	}
+}
+
+func TestBuildRecommendation_SystemProxyOnlyIncludesInteractiveCaveat(t *testing.T) {
+	rec := BuildRecommendation(&Report{Verdict: VerdictSystemProxyOnly})
+	joined := strings.Join(rec.Notes, "\n")
+	if !strings.Contains(joined, "互動探測") {
+		t.Fatalf("SYSTEM_PROXY_ONLY notes should guide interactive probe for login/auth bypasses, got %q", joined)
+	}
+}
+
+

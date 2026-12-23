@@ -125,7 +125,7 @@ func (m *Monitor) PollOnce() error {
 			if row.State == MIB_TCP_STATE_LISTEN {
 				continue
 			}
-			if row.RemoteAddr == "0.0.0.0" && row.RemotePort == 0 {
+			if (row.RemoteAddr == "0.0.0.0" || row.RemoteAddr == "::") && row.RemotePort == 0 {
 				continue
 			}
 			key := fmt.Sprintf("TCP|%d|%s|%d|%s|%d", row.PID, row.LocalAddr, row.LocalPort, row.RemoteAddr, row.RemotePort)

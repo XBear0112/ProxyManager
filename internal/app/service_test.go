@@ -2518,3 +2518,168 @@ func TestGetCrashRecoverySnapshotIsDetached(t *testing.T) {
 	}
 }
 
+func TestLaunchAppL1WaitsForJobTreeBeforeClosing(t *testing.T) {
+	st := newStore(t)
+	starter := &treeStarter{}
+	svc, err := app.NewService(st, app.Options{Starter: starter.start})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer svc.Shutdown(context.Background())
+
+	p, err := svc.SaveProxy(profile.ProxyProfile{
+		Name:     "local",
+		Protocol: profile.ProtocolHTTP,
+		Host:     "127.0.0.1",
+		Port:     7890,
+	})
+	if err != nil {
+		t.Fatalf("SaveProxy: %v", err)
+	}
+	a, err := svc.SaveApp(profile.AppProfile{
+		Name:    "Gemini",
+		ExePath: `C:\Apps\Gemini\Gemini.exe`,
+		ProxyID: p.ID,
+		Mode:    profile.ModeL1,
+	})
+	if err != nil {
+		t.Fatalf("SaveApp: %v", err)
+	}
+
+	sess, err := svc.LaunchApp(a.ID)
+	if err != nil {
+		t.Fatalf("LaunchApp: %v", err)
+	}
+	h := starter.handle(0)
+	// 模擬啟動器外殼（如 Squirrel / Gemini Launcher）拉起真正子進程後立即退出。
+	h.setPIDs([]uint32{4242})
+	h.signalExit()
+
+	time.Sleep(700 * time.Millisecond)
+	if h.closeCount() != 0 {
+		t.Fatalf("L1 job handle must NOT be closed while child processes remain (closes=%d)", h.closeCount())
+	}
+	for _, s := range svc.ListSessions() {
+		if s.ID == sess.ID && !s.Running {
+			t.Fatalf("L1 session must stay running while child processes remain: %+v", s)
+		}
+	}
+
+	// 所有子進程都退出後才標記結束並釋放 Job 句柄。
+	h.setPIDs(nil)
+	waitFor(t, func() bool { return h.closeCount() == 1 }, "L1 job handle closed after job tree emptied")
+	for _, s := range svc.ListSessions() {
+		if s.ID == sess.ID && s.Running {
+			t.Fatalf("L1 session must be marked exited once job tree empties: %+v", s)
+		}
+	}
+}
+
+func TestLaunchAppSystemWaitsForJobTreeAndStopSessionCloses(t *testing.T) {
+	st := newStore(t)
+	starter := &treeStarter{}
+	svc, err := app.NewService(st, app.Options{Starter: starter.start})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer svc.Shutdown(context.Background())
+
+	a, err := svc.SaveApp(profile.AppProfile{
+		Name:    "SysLauncher",
+		ExePath: `C:\Apps\Sys\Launcher.exe`,
+		Mode:    profile.ModeSystem,
+	})
+	if err != nil {
+		t.Fatalf("SaveApp: %v", err)
+	}
+
+	sess, err := svc.LaunchApp(a.ID)
+	if err != nil {
+		t.Fatalf("LaunchApp: %v", err)
+	}
+	h := starter.handle(0)
+	h.setPIDs([]uint32{5151})
+	h.signalExit()
+
+	time.Sleep(700 * time.Millisecond)
+	if h.closeCount() != 0 {
+		t.Fatalf("SYSTEM job handle must NOT be closed while child processes remain (closes=%d)", h.closeCount())
+	}
+
+	// 使用者主動點停止進程樹時，必須立即關閉 Job 句柄（觸發 KILL_ON_JOB_CLOSE）並標記結束。
+	if err := svc.StopSession(sess.ID); err != nil {
+		t.Fatalf("StopSession: %v", err)
+	}
+	if h.closeCount() != 1 {
+		t.Fatalf("StopSession must close job handle once, got %d", h.closeCount())
+	}
+	for _, s := range svc.ListSessions() {
+		if s.ID == sess.ID && s.Running {
+			t.Fatalf("session must be marked exited after StopSession: %+v", s)
+		}
+	}
+}
+
+func TestRunBypassProbeForwardsManualStopAndCancelsCleanly(t *testing.T) {
+	st := newStore(t)
+	started := make(chan probe.RunConfig, 1)
+	svc, err := app.NewService(st, app.Options{
+		BypassProber: func(ctx context.Context, cfg probe.RunConfig) (*probe.Report, error) {
+			started <- cfg
+			<-ctx.Done()
+			return &probe.Report{
+				Verdict:          probe.VerdictDirectBypass,
+				RecommendedLevel: probe.LevelL3,
+				ProxyMechanism:   probe.MechanismBypass,
+				Command:          cfg.Command,
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer svc.Shutdown(context.Background())
+
+	done := make(chan *probe.Report, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		rep, err := svc.RunBypassProbe(app.ProbeRequest{
+			Command:       []string{`C:\Apps\Gemini\Gemini.exe`},
+			DurationSec:   999, // ManualStop 必須忽略停用的秒數欄位。
+			InjectionMode: probe.InjectAuto,
+			ManualStop:    true,
+		})
+		if err != nil {
+			errCh <- err
+			return
+		}
+		done <- rep
+	}()
+
+	var gotCfg probe.RunConfig
+	select {
+	case gotCfg = <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("prober did not start")
+	}
+	if !gotCfg.ManualStop {
+		t.Fatal("expected ManualStop=true forwarded to BypassProber")
+	}
+	if !svc.CancelBypassProbe() {
+		t.Fatal("expected CancelBypassProbe to cancel the active manual_stop probe")
+	}
+
+	select {
+	case err := <-errCh:
+		t.Fatalf("RunBypassProbe failed: %v", err)
+	case rep := <-done:
+		if rep.Verdict != probe.VerdictDirectBypass {
+			t.Fatalf("unexpected verdict: %+v", rep)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("RunBypassProbe did not finish after CancelBypassProbe")
+	}
+}
+
+
+

@@ -28,6 +28,9 @@ type RunConfig struct {
 	Duration              time.Duration
 	PollInterval          time.Duration
 	IncludeLoopbackBypass bool
+	// ManualStop 啟用互動式探測：忽略 Duration，持續觀測直到呼叫端取消 ctx
+	// 才結束並產出完整報告，適合登入／OAuth 等需人工操作的驗證流程。
+	ManualStop bool
 	// InjectionMode is "", env_only, arg_only, env_and_arg or auto. Empty means
 	// env_and_arg when the command carries {{PROXY_URL}}, env_only otherwise.
 	InjectionMode string
@@ -145,20 +148,36 @@ func Run(ctx context.Context, cfg RunConfig) (*Report, error) {
 	if cfg.PollInterval < 0 {
 		return nil, errors.New("probe: negative poll interval")
 	}
+	if cfg.ManualStop && (ctx == nil || ctx.Done() == nil) {
+		return nil, errors.New("probe: manual_stop requires a cancellable context")
+	}
 
 	effectiveMode, err := ResolveInjectionMode(cfg.InjectionMode, cfg.Command)
 	if err != nil {
 		return nil, err
 	}
 	if effectiveMode == InjectAuto {
-		return runAuto(ctx, cfg)
+		if !cfg.ManualStop {
+			return runAuto(ctx, cfg)
+		}
+		// 互動探測僅執行單次啟動，避免要求使用者重複操作登入兩輪；
+		// 命令已帶 {{PROXY_URL}} 時同時保留參數與環境變數，否則測環境變數／系統代理。
+		if hasPlaceholder(cfg.Command[1:]) {
+			effectiveMode = InjectEnvAndArg
+		} else {
+			effectiveMode = InjectEnvOnly
+		}
 	}
 
 	rep, err := runSingle(ctx, cfg, effectiveMode)
 	if err != nil {
 		return nil, err
 	}
-	rep.Steps = []ProbeStep{stepFromReport(rep, effectiveMode, "", "單輪探測："+effectiveMode)}
+	stepLabel := "單輪探測：" + effectiveMode
+	if cfg.ManualStop {
+		stepLabel = "互動探測（手動停止）：" + effectiveMode
+	}
+	rep.Steps = []ProbeStep{stepFromReport(rep, effectiveMode, "", stepLabel)}
 	rep.Recommendation = BuildRecommendation(rep)
 	return rep, nil
 }
@@ -277,11 +296,15 @@ func runSingle(ctx context.Context, cfg RunConfig, effectiveMode string) (*Repor
 	}()
 
 	monitor.Start()
-	timer := time.NewTimer(duration)
-	defer timer.Stop()
-	select {
-	case <-timer.C:
-	case <-ctx.Done():
+	if cfg.ManualStop {
+		<-ctx.Done()
+	} else {
+		timer := time.NewTimer(duration)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+		}
 	}
 	monitor.Stop()
 

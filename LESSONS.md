@@ -90,3 +90,13 @@
 - **修复**：`internal/jobrunner/jobrunner_windows.go:73-87` 新增 `LaunchConfig.HideWindow`（啟用 `CREATE_NO_WINDOW`）；`internal/l3/proxifyre.go:346` 啟動 `ProxiFyre.exe` 時指定 `HideWindow: true` 靜默運行；`internal/app/service.go:1017-1075` 改寫 `watchL3` 於目標 Job 行程樹全部清空後自動撤銷 L3 規則（單規則停止並還原設定、多規則熱更新），「僅規則」維持常駐。
 - **预防**：凡從 GUI 啟動內部背景 CLI 引擎（如 `ProxiFyre.exe`、`--l3-watchdog`）一律加上 `CREATE_NO_WINDOW` 靜默啟動，避免向使用者暴露 `CREATE_NEW_PROCESS_GROUP` 禁用 `Ctrl+C` 的殘缺主控台。自動化防線：`internal/jobrunner/jobrunner_test.go`（`TestCreationFlags_HideWindowTogglesCreateNoWindow`）、`internal/l3/l3_test.go`（`TestApplyStartsProxiFyreHidden`）、`internal/app/service_test.go`（`TestLaunchAppL3HappyPathAndAutoStopOnExit`、`TestLaunchAppL3WaitsForJobTreeBeforeAutoStop`）。
 - **影响范围**：`internal/jobrunner`、`internal/l3`、`internal/app`、Windows `CreateProcess` 視窗與訊號旗標
+
+### [2026-12-23] 啟動器外殼提早退出致 L1 `KILL_ON_JOB_CLOSE` 誤殺子進程，以及冷啟動 3 秒＋僅 IPv4 探測盲區
+
+- **状态**：已闭环
+- **现象**：(1) 以 L1 啟動帶啟動器外殼的桌面應用（如 `Gemini.exe` 419 KB `Gemini Launcher` 拉起 `app-1.29.2\Gemini.exe` 後立刻退出）時，程式隨即被自動結束；(2) 對 Gemini 執行 3 秒冷啟動繞過探測顯示 `SYSTEM_PROXY_ONLY`，但實際點擊登入走 OAuth 換 token 時底層原生 `libcurl` 模組直連逾時。
+- **根因**：(1) `Service.watch` 僅等待根行程句柄退出（`WaitExit`），根啟動器一結束便呼叫 `markExited` 關閉 Windows Job Object 句柄，觸發 `KILL_ON_JOB_CLOSE` 把同 Job 內仍在運行的真正子進程整棵殺掉（`watchL3` 已透過 `ListPIDs()` 等整棵樹歸零，但 L1 / SYSTEM 的 `watch` 遺漏了同一邏輯）；(2) `nettable_windows.go` 硬編碼僅查 `AF_INET`（IPv4）而漏掉所有 `AF_INET6`（IPv6）TCP/UDP 連線，且 3 秒冷啟動探測未覆蓋需人工點擊的登入／OAuth 互動流量。
+- **修复**：`internal/app/service.go:589-595,1004-1067` 抽取共用 `waitForProcessTree` 讓 L1 / SYSTEM / L3 皆等待 Job Object 進程樹歸零才釋放句柄；`internal/nettable/nettable_windows.go:19-218` 與 `internal/nettable/nettable.go:128` 補齊 `AF_INET6` TCP/UDP 讀取與 `::`:0 過濾；`internal/probe/probe.go`、`internal/probe/recommend.go`、`internal/app/types.go`、`frontend/src/main.ts` 新增「互動探測（手動停止）」模式與 `SYSTEM_PROXY_ONLY` 單一事實來源警示。
+- **预防**：凡以 `KILL_ON_JOB_CLOSE` Job Object 管理目標應用生命週期，所有監看路徑必須共用 `waitForProcessTree`（等根行程退出且 `ListPIDs()` 歸零）；Windows 連線表監控須同時查詢 `AF_INET` 與 `AF_INET6`；涉及登入／認證等延後觸發網路動作的應用須以互動探測驗證。自動化防線：`internal/app/service_test.go`（`TestLaunchAppL1WaitsForJobTreeBeforeClosing`、`TestLaunchAppSystemWaitsForJobTreeAndStopSessionCloses`、`TestRunBypassProbeForwardsManualStopAndCancelsCleanly`）、`internal/app/service_windows_test.go`（`TestLaunchAppL1RealLauncherStubSurvivesRootExit`）、`internal/nettable/nettable_test.go`（`TestWin32TableReader_RealTables/IPv6`、`TestPollOnce_FiltersUnspecifiedIPv6AndKeepsIPv6Bypass`）、`internal/probe/probe_test.go`（`TestRun_ManualStopWaitsUntilCancelAndReturnsReport`、`TestRun_ManualStopAutoPreservesPlaceholderArgs`、`TestClassify_IPv6DirectBypassAndLoopback`）。
+- **影响范围**：`internal/app`、`internal/nettable`、`internal/probe`、`frontend/src/main.ts`、L1 Job 進程樹生命週期、IPv6 繞過探測、互動探測
+

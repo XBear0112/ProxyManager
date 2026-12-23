@@ -124,7 +124,9 @@ type ProbeRequest struct {
 	DurationSec           int      `json:"duration_sec"`
 	PollMs                int      `json:"poll_ms"`
 	IncludeLoopbackBypass bool     `json:"include_loopback_bypass"`
-	// InjectionMode 為空或 env_only / arg_only / env_and_arg。
+	// ManualStop 為 true 時改為互動探測：不限秒數，等使用者手動呼叫 CancelBypassProbe 才停止並產出報告。
+	ManualStop bool `json:"manual_stop"`
+	// InjectionMode 為空或 env_only / arg_only / env_and_arg / auto。
 	InjectionMode string `json:"injection_mode"`
 	// ExtraArgs 為此次探測臨時附加於命令尾端的參數，不寫回已儲存的軟體設定。
 	ExtraArgs []string `json:"extra_args"`

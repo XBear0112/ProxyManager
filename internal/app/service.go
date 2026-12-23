@@ -585,23 +585,13 @@ func (s *Service) launch(a profile.AppProfile, cfg jobrunner.LaunchConfig, mode,
 	return cloneSession(sess.dto), nil
 }
 
-// watch 輪詢行程是否自然退出；退出時自動標記並釋放句柄。
+// watch 等待整棵 Job 進程樹自然退出；退出後自動標記並釋放句柄。
 func (s *Service) watch(sess *session) {
 	defer s.wg.Done()
-	ticker := time.NewTicker(sessionWaitInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-sess.stopCh:
-			return
-		case <-ticker.C:
-		}
-		exited, err := sess.handle.WaitExit(sessionWaitInterval)
-		if err != nil || exited {
-			s.markExited(sess)
-			return
-		}
+	if !waitForProcessTree(sess.stopCh, sess.handle) {
+		return
 	}
+	s.markExited(sess)
 }
 
 func (s *Service) markExited(sess *session) {
@@ -1009,6 +999,52 @@ type pidLister interface {
 	ListPIDs() ([]uint32, error)
 }
 
+// waitForProcessTree 等待根行程與同一個 Job Object 內所有子行程都自然退出。
+// 回傳 true 代表進程樹自然結束；回傳 false 代表收到 stopCh 外部停止訊號。
+func waitForProcessTree(stopCh <-chan struct{}, handle ProcessHandle) bool {
+	ticker := time.NewTicker(sessionWaitInterval)
+	defer ticker.Stop()
+
+	var waitErr error
+	for {
+		select {
+		case <-stopCh:
+			return false
+		case <-ticker.C:
+		}
+		exited, err := handle.WaitExit(sessionWaitInterval)
+		if err != nil || exited {
+			waitErr = err
+			break
+		}
+	}
+
+	// 根行程退出後，若句柄可列出 Job 內 PID（例：Squirrel / Gemini Launcher /
+	// 遊戲啟動器外殼拉起真正子進程後立即退出），必須等整棵行程樹歸零，
+	// 否則提前關閉 Job 句柄會觸發 KILL_ON_JOB_CLOSE 把仍在運行的子進程一併殺掉。
+	if waitErr == nil {
+		if lister, ok := handle.(pidLister); ok {
+			for {
+				select {
+				case <-stopCh:
+					return false
+				default:
+				}
+				pids, err := lister.ListPIDs()
+				if err != nil || len(pids) == 0 {
+					break
+				}
+				select {
+				case <-stopCh:
+					return false
+				case <-ticker.C:
+				}
+			}
+		}
+	}
+	return true
+}
+
 // watchL3 監看「L3 啟動」會話的目標行程樹；整棵行程樹全部退出後，
 // 自動撤銷此會話的 L3 規則（若已無其他 L3 會話則停止後端並還原 app-config.json；
 // 若仍有其他 L3 會話則熱更新只保留其餘規則）。
@@ -1016,46 +1052,13 @@ type pidLister interface {
 // 「僅規則」（StartL3Rule / RuleOnly）不會啟動本 goroutine，規則常駐直到使用者手動停止。
 func (s *Service) watchL3(sess *session) {
 	defer s.wg.Done()
-
-	// 1. 等根行程退出（全程監聽 stopCh，收到停止訊號立即返回）。
-	var waitErr error
-waitRoot:
-	for {
-		select {
-		case <-sess.stopCh:
-			return
-		case <-time.After(sessionWaitInterval):
-		}
-		exited, err := sess.handle.WaitExit(sessionWaitInterval)
-		if err != nil || exited {
-			waitErr = err
-			break waitRoot
-		}
+	if !waitForProcessTree(sess.stopCh, sess.handle) {
+		return
 	}
 
-	// 2. 根行程退出後，若句柄可列出 Job 內 PID，必須等整棵行程樹結束，
-	//    否則啟動器自行退出但遊戲仍在同一個 Job Object 內運行時，
-	//    規則會被過早撤銷。
-	if waitErr == nil {
-		if lister, ok := sess.handle.(pidLister); ok {
-		waitTree:
-			for {
-				select {
-				case <-sess.stopCh:
-					return
-				case <-time.After(sessionWaitInterval):
-				}
-				pids, err := lister.ListPIDs()
-				if err != nil || len(pids) == 0 {
-					break waitTree
-				}
-			}
-		}
-	}
-
-	// 3. 行程樹全部退出：自動撤銷此會話的 L3 規則。
-	//    stopL3Session 對「已結束會話」冪等返回，因此與 StopSession / Shutdown
-	//    併發時零重複停止、零死鎖（鎖順序固定為 l3Mu → mu）。
+	// 行程樹全部退出：自動撤銷此會話的 L3 規則。
+	// stopL3Session 對「已結束會話」冪等返回，因此與 StopSession / Shutdown
+	// 併發時零重複停止、零死鎖（鎖順序固定為 l3Mu → mu）。
 	s.l3Mu.Lock()
 	s.reconcileL3()
 	_ = s.stopL3Session(sess)
@@ -1142,15 +1145,18 @@ func (s *Service) ClearExitedSessions() int {
 // ---------------------------------------------------------------- 繞過探測
 
 func validateProbeRequest(req ProbeRequest) (time.Duration, time.Duration, error) {
-	if req.DurationSec < 0 || req.DurationSec > MaxProbeDurationSec {
-		return 0, 0, fmt.Errorf("app: duration_sec %d out of range 0..%d", req.DurationSec, MaxProbeDurationSec)
-	}
 	if req.PollMs < 0 || req.PollMs > MaxProbePollMs || (req.PollMs > 0 && req.PollMs < MinProbePollMs) {
 		return 0, 0, fmt.Errorf("app: poll_ms %d out of range %d..%d (0 = default)", req.PollMs, MinProbePollMs, MaxProbePollMs)
 	}
-	dur := time.Duration(req.DurationSec) * time.Second
-	if req.DurationSec == 0 {
-		dur = time.Duration(DefaultProbeDurationSec) * time.Second
+	var dur time.Duration
+	if !req.ManualStop {
+		if req.DurationSec < 0 || req.DurationSec > MaxProbeDurationSec {
+			return 0, 0, fmt.Errorf("app: duration_sec %d out of range 0..%d", req.DurationSec, MaxProbeDurationSec)
+		}
+		dur = time.Duration(req.DurationSec) * time.Second
+		if req.DurationSec == 0 {
+			dur = time.Duration(DefaultProbeDurationSec) * time.Second
+		}
 	}
 	poll := time.Duration(req.PollMs) * time.Millisecond
 	if req.PollMs == 0 {
@@ -1175,6 +1181,7 @@ func (s *Service) RunBypassProbe(req ProbeRequest) (*probe.Report, error) {
 		Duration:              dur,
 		PollInterval:          poll,
 		IncludeLoopbackBypass: req.IncludeLoopbackBypass,
+		ManualStop:            req.ManualStop,
 		InjectionMode:         strings.TrimSpace(req.InjectionMode),
 	}
 	if appID != "" {
